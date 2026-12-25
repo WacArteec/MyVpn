@@ -21,18 +21,15 @@
           <div><strong>{{.View.Sub.Label}}</strong> <span class="dim small">{{.View.Protocol}} · {{.View.EndpointName}}</span></div>
           {{if .View.Online}}<span class="badge on">онлайн</span>{{else}}<span class="badge off">офлайн</span>{{end}}
         </div>
-        {{if .View.Client.URI}}
         <div class="field">
           <label for="sub-link-{{.View.Sub.ID}}">Ссылка подписки</label>
           <div class="copy-wrap">
-            <div class="input mono uri-box" id="sub-link-{{.View.Sub.ID}}" role="textbox" aria-readonly="true">{{.View.Client.URI}}</div>
+            <div class="input mono uri-box" id="sub-link-{{.View.Sub.ID}}" role="textbox" aria-readonly="true">{{.SubURL}}</div>
             <button class="btn sm" type="button" data-copy="#sub-link-{{.View.Sub.ID}}">Скопировать</button>
           </div>
+          <p class="dim small">Для клиента: <a href="{{.ConfigURL}}">YAML-конфиг</a> · <a href="{{.LinkURL}}">URI-ссылка ({{.View.Protocol}})</a></p>
         </div>
         {{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код подписки {{.View.Sub.Label}}">{{end}}
-        {{else}}
-        <p class="dim small">Ссылка появится на странице устройства.</p>
-        {{end}}
         <div class="btn-row"><a class="btn ghost sm" href="/devices/{{.View.Sub.ID}}">Открыть устройство</a></div>
       </article>
       {{end}}

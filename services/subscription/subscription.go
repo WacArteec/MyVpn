@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/db"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/kv"
 	"git.cu3rd.ru/cu3rd/vpn/models/subscription"
@@ -34,7 +35,38 @@ var (
 	ErrLimit = errors.New("subscription limit reached")
 	// ErrEndpointDisabled reports a credential request for a disabled endpoint.
 	ErrEndpointDisabled = errors.New("endpoint is disabled")
+	// ErrTokenNotFound reports a public token that resolves to no live
+	// credential. Unknown, disabled, revoked, malformed and orphaned tokens
+	// all map here: a public route must not tell them apart.
+	ErrTokenNotFound = errors.New("subscription not found")
 )
+
+// Public token geometry. Tokens are minted as 18 random bytes in base64url
+// (24 characters); the bounds reject junk before it reaches the database
+// without cutting off any token the panel itself can issue.
+const (
+	TokenMinLen = 16
+	TokenMaxLen = 64
+)
+
+// ValidToken reports whether a string can be a token this panel minted. It is
+// a cheap shape check, not proof of existence: scanning bots send paths and
+// binary junk that has no business in a database query.
+func ValidToken(token string) bool {
+	if len(token) < TokenMinLen || len(token) > TokenMaxLen {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // View is a subscription as the interface shows it.
 type View struct {
@@ -168,6 +200,37 @@ func (s *Service) Client(ctx context.Context, sub *subscription.Subscription) (p
 	return driver.Client(protocol.Endpoint{
 		ID: ep.ID, Name: ep.Name, Protocol: ep.Protocol, Config: json.RawMessage(ep.Config),
 	}, protocol.Credential{Token: sub.Token, Secret: secret, Label: sub.Label})
+}
+
+// PublicClient resolves a subscription by its public bearer token and renders
+// what the client imports. The token is the access: no session is involved.
+// Everything that is not a live credential of a live endpoint is reported as
+// ErrTokenNotFound, so the route cannot be used to probe for tokens.
+func (s *Service) PublicClient(ctx context.Context, token string) (protocol.Client, error) {
+	if !ValidToken(token) {
+		return protocol.Client{}, ErrTokenNotFound
+	}
+	sub, err := subscription.GetByToken(ctx, token)
+	if err != nil {
+		if errors.Is(err, db.ErrNotExist) {
+			return protocol.Client{}, ErrTokenNotFound
+		}
+		return protocol.Client{}, err
+	}
+	if !sub.Enabled || sub.RevokedUnix != 0 {
+		return protocol.Client{}, ErrTokenNotFound
+	}
+	ep, err := endpoint.GetByID(ctx, sub.EndpointID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotExist) {
+			return protocol.Client{}, ErrTokenNotFound
+		}
+		return protocol.Client{}, err
+	}
+	if !ep.Enabled {
+		return protocol.Client{}, ErrTokenNotFound
+	}
+	return s.Client(ctx, sub)
 }
 
 // Toggle turns a credential on or off.

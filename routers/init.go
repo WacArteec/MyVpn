@@ -10,10 +10,12 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"git.cu3rd.ru/cu3rd/vpn/models/audit"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/modules/ratelimit"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
 	"git.cu3rd.ru/cu3rd/vpn/services/auth"
 	"git.cu3rd.ru/cu3rd/vpn/services/subscription"
@@ -23,17 +25,30 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 )
 
+// PublicRequestLimit is how many anonymous requests one address may make to
+// the public subscription routes per minute. The routes exist to be opened by
+// a client, not to be scraped; a human re-importing a config stays far below.
+const (
+	PublicRequestLimit  = 60
+	PublicRequestWindow = time.Minute
+)
+
 // Handlers carries the dependencies every route needs.
 type Handlers struct {
 	Auth    *auth.Manager
 	Subs    *subscription.Service
 	Render  *web.Renderer
 	Keyring *crypto.Keyring
+	// Public limits anonymous callers of the subscription routes by address.
+	Public *ratelimit.Limiter
 }
 
 // New builds the handler set.
 func New(a *auth.Manager, subs *subscription.Service, renderer *web.Renderer, keyring *crypto.Keyring) *Handlers {
-	return &Handlers{Auth: a, Subs: subs, Render: renderer, Keyring: keyring}
+	return &Handlers{
+		Auth: a, Subs: subs, Render: renderer, Keyring: keyring,
+		Public: ratelimit.New(PublicRequestLimit, PublicRequestWindow),
+	}
 }
 
 // Mount installs a feature's routes. Feature files call RegisterMount from

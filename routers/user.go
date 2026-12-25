@@ -46,7 +46,12 @@ func mountUser(h *Handlers, r chi.Router) {
 
 type dashboardSubscription struct {
 	View *subservice.View
-	QR   template.URL
+	// SubURL is the public address a client imports; ConfigURL and LinkURL are
+	// the same credential in its two forms (YAML file and olcrtc:// URI).
+	SubURL    string
+	ConfigURL string
+	LinkURL   string
+	QR        template.URL
 }
 
 type dashboardPage struct {
@@ -91,14 +96,15 @@ func (h *Handlers) dashboard(w http.ResponseWriter, r *http.Request) {
 			online = append(online, view)
 		}
 		item := dashboardSubscription{View: view}
-		if view.Client.URI != "" {
-			qr, err := qrDataURL(view.Client.URI)
-			if err != nil {
-				h.serverError(w, r, "создать QR-код", err)
-				return
-			}
-			item.QR = qr
+		item.SubURL = subscriptionURL(view.Sub.Token)
+		item.ConfigURL = item.SubURL
+		item.LinkURL = item.SubURL + "/link"
+		qr, err := qrDataURL(item.SubURL)
+		if err != nil {
+			h.serverError(w, r, "создать QR-код", err)
+			return
 		}
+		item.QR = qr
 		subs = append(subs, item)
 	}
 	data := dashboardPage{
