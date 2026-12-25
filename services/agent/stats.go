@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,12 +13,20 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 )
 
+const (
+	statsBodyLimit = 8 * 1024 * 1024
+	statsTimeout   = 10 * time.Second
+)
+
+// olcrtcStats — ответ /stats olcrtc. Поле link может быть bool, числом или
+// строкой состояния, поэтому разбирается отдельно.
 type olcrtcStats struct {
 	Link  json.RawMessage        `json:"link"`
 	Keys  map[string]trafficPair `json:"keys"`
 	Total trafficPair            `json:"total"`
 }
 
+// trafficPair — счётчики движка. olcrtc отдаёт up/down, hysteria — tx/rx.
 type trafficPair struct {
 	Up   uint64 `json:"up"`
 	Down uint64 `json:"down"`
@@ -36,50 +43,69 @@ type statsSnapshot struct {
 
 type statsCollector struct {
 	client *http.Client
-	mu     sync.Mutex
-	last   map[int64]statsSnapshot
+	now    func() int64
+
+	mu   sync.Mutex
+	last map[int64]statsSnapshot
 }
 
 func newStatsCollector() *statsCollector {
 	return &statsCollector{
-		client: &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{Timeout: statsTimeout},
+		now:    func() int64 { return time.Now().Unix() },
 		last:   make(map[int64]statsSnapshot),
 	}
 }
 
+// collect читает счётчики всех запущенных endpoint'ов и превращает их в дельты
+// с прошлого опроса. Ошибка одного движка не мешает остальным.
 func (c *statsCollector) collect(ctx context.Context, snapshots []endpointSnapshot, logger logger) []nodeapi.Sample {
 	var samples []nodeapi.Sample
+	seen := make(map[int64]struct{}, len(snapshots))
 	for _, endpoint := range snapshots {
+		seen[endpoint.cfg.ID] = struct{}{}
 		if endpoint.state != nodeapi.StateRunning || endpoint.cfg.StatsAddr == "" {
 			continue
 		}
-		var endpointSamples []nodeapi.Sample
-		var link bool
-		var err error
-		switch endpoint.cfg.Engine {
-		case "olcrtc":
-			var stats olcrtcStats
-			stats, err = c.fetchOlcrtc(ctx, endpoint.cfg.StatsAddr)
-			if err == nil {
-				endpointSamples, link = c.olcrtcSamples(endpoint, stats)
-			}
-		case "hysteria":
-			var stats hysteriaStats
-			stats, err = c.fetchHysteria(ctx, endpoint.cfg.StatsAddr, endpoint.cfg.StatsToken)
-			if err == nil {
-				endpointSamples, link = c.hysteriaSamples(endpoint, stats)
-			}
-		default:
-			err = fmt.Errorf("неизвестный движок %s", endpoint.cfg.Engine)
-		}
+		endpointSamples, link, err := c.collectEndpoint(ctx, endpoint)
 		if err != nil {
-			logger.Warn("не удалось получить статистику", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "state", endpoint.state, "error", err)
+			logger.Warn("не удалось получить статистику", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "error", err)
 			continue
 		}
 		logger.setLink(endpoint.cfg.ID, link)
 		samples = append(samples, endpointSamples...)
 	}
+	c.prune(seen)
 	return samples
+}
+
+func (c *statsCollector) collectEndpoint(ctx context.Context, endpoint endpointSnapshot) ([]nodeapi.Sample, bool, error) {
+	switch endpoint.cfg.Engine {
+	case "olcrtc":
+		body, err := c.fetch(ctx, "http://"+endpoint.cfg.StatsAddr+"/stats", "")
+		if err != nil {
+			return nil, false, fmt.Errorf("получить stats olcrtc: %w", err)
+		}
+		stats, err := parseOlcrtcStats(body)
+		if err != nil {
+			return nil, false, err
+		}
+		return c.olcrtcSamples(endpoint, stats), linkIsUp(stats.Link), nil
+	case "hysteria":
+		// clear=1: движок отдаёт счётчики и обнуляет их, поэтому дельты уже
+		// готовы, а потерять их нельзя — они уходят в spool.
+		body, err := c.fetch(ctx, "http://"+endpoint.cfg.StatsAddr+"/traffic?clear=1", endpoint.cfg.StatsToken)
+		if err != nil {
+			return nil, false, fmt.Errorf("получить traffic hysteria: %w", err)
+		}
+		stats, err := parseHysteriaStats(body)
+		if err != nil {
+			return nil, false, err
+		}
+		return hysteriaSamples(endpoint.cfg, stats, c.now()), true, nil
+	default:
+		return nil, false, fmt.Errorf("неизвестный движок %s", endpoint.cfg.Engine)
+	}
 }
 
 type logger interface {
@@ -87,53 +113,66 @@ type logger interface {
 	setLink(id int64, link bool)
 }
 
-func (c *statsCollector) fetchOlcrtc(ctx context.Context, addr string) (olcrtcStats, error) {
-	var stats olcrtcStats
-	if err := c.getJSON(ctx, "http://"+addr+"/stats", "", &stats); err != nil {
-		return olcrtcStats{}, fmt.Errorf("получить stats olcrtc: %w", err)
-	}
-	return stats, nil
-}
-
-func (c *statsCollector) fetchHysteria(ctx context.Context, addr, token string) (hysteriaStats, error) {
-	var stats hysteriaStats
-	if err := c.getJSON(ctx, "http://"+addr+"/traffic?clear=1", token, &stats); err != nil {
-		return nil, fmt.Errorf("получить traffic hysteria: %w", err)
-	}
-	return stats, nil
-}
-
-func (c *statsCollector) getJSON(ctx context.Context, url, token string, output any) error {
+func (c *statsCollector) fetch(ctx context.Context, url, token string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("создать запрос: %w", err)
+		return nil, fmt.Errorf("создать запрос: %w", err)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("выполнить запрос: %w", err)
+		return nil, fmt.Errorf("выполнить запрос: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, panelErrorBodyLimit+1))
 		if readErr != nil {
-			return fmt.Errorf("прочитать ответ с ошибкой: %w", readErr)
+			return nil, fmt.Errorf("прочитать ответ с ошибкой: %w", readErr)
 		}
 		if len(body) > panelErrorBodyLimit {
 			body = body[:panelErrorBodyLimit]
 		}
-		return fmt.Errorf("движок вернул HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("движок вернул HTTP %d: %s", resp.StatusCode, string(body))
 	}
-	if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
-		return fmt.Errorf("декодировать ответ: %w", err)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, statsBodyLimit))
+	if err != nil {
+		return nil, fmt.Errorf("прочитать ответ: %w", err)
 	}
-	return nil
+	return body, nil
 }
 
-func (c *statsCollector) olcrtcSamples(endpoint endpointSnapshot, stats olcrtcStats) ([]nodeapi.Sample, bool) {
-	link := linkIsUp(stats.Link)
+// prune забывает счётчики удалённых endpoint'ов, чтобы карта не росла.
+func (c *statsCollector) prune(alive map[int64]struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id := range c.last {
+		if _, ok := alive[id]; !ok {
+			delete(c.last, id)
+		}
+	}
+}
+
+func parseOlcrtcStats(body []byte) (olcrtcStats, error) {
+	var stats olcrtcStats
+	if err := json.Unmarshal(body, &stats); err != nil {
+		return olcrtcStats{}, fmt.Errorf("разобрать stats olcrtc: %w", err)
+	}
+	return stats, nil
+}
+
+func parseHysteriaStats(body []byte) (hysteriaStats, error) {
+	var stats hysteriaStats
+	if err := json.Unmarshal(body, &stats); err != nil {
+		return nil, fmt.Errorf("разобрать traffic hysteria: %w", err)
+	}
+	return stats, nil
+}
+
+// olcrtcSamples считает дельты по key_id. При смене поколения (перезапуск
+// движка) счётчики начинаются с нуля, поэтому первый опрос — только база.
+func (c *statsCollector) olcrtcSamples(endpoint endpointSnapshot, stats olcrtcStats) []nodeapi.Sample {
 	current := make(map[string]trafficPair, len(stats.Keys))
 	for keyID, pair := range stats.Keys {
 		current[keyID] = trafficPair{Up: pair.Up, Down: pair.Down}
@@ -144,19 +183,20 @@ func (c *statsCollector) olcrtcSamples(endpoint endpointSnapshot, stats olcrtcSt
 	c.last[endpoint.cfg.ID] = statsSnapshot{generation: endpoint.generation, keys: current}
 	c.mu.Unlock()
 	if !known || previous.generation != endpoint.generation {
-		return nil, link
+		return nil
 	}
 
 	tokens := make(map[string]string, len(endpoint.cfg.Credentials))
 	for _, credential := range endpoint.cfg.Credentials {
 		tokens[credential.KeyID] = credential.Token
 	}
-	return deltas(endpoint.cfg.ID, tokens, previous.keys, current), link
+	return counterDeltas(endpoint.cfg.ID, tokens, previous.keys, current, c.now())
 }
 
-func (c *statsCollector) hysteriaSamples(endpoint endpointSnapshot, stats hysteriaStats) ([]nodeapi.Sample, bool) {
-	tokens := make(map[string]string, len(endpoint.cfg.Credentials))
-	for _, credential := range endpoint.cfg.Credentials {
+// hysteriaSamples превращает ответ с clear=1 в готовые дельты по токенам.
+func hysteriaSamples(cfg nodeapi.EndpointConfig, stats hysteriaStats, at int64) []nodeapi.Sample {
+	tokens := make(map[string]string, len(cfg.Credentials))
+	for _, credential := range cfg.Credentials {
 		tokens[credential.Token] = credential.Token
 	}
 	samples := make([]nodeapi.Sample, 0, len(stats))
@@ -168,19 +208,21 @@ func (c *statsCollector) hysteriaSamples(endpoint endpointSnapshot, stats hyster
 			continue
 		}
 		samples = append(samples, nodeapi.Sample{
-			EndpointID: endpoint.cfg.ID,
+			EndpointID: cfg.ID,
 			Token:      token,
 			Up:         uint64ToInt64(pair.Tx),
 			Down:       uint64ToInt64(pair.Rx),
-			At:         time.Now().Unix(),
+			At:         at,
 		})
 	}
-	return samples, true
+	return samples
 }
 
-func deltas(endpointID int64, tokens map[string]string, previous, current map[string]trafficPair) []nodeapi.Sample {
+// counterDeltas вычитает прошлые монотонные счётчики. Сброс счётчика вниз
+// трактуется как потеря базы: дельта не начисляется, чтобы не отправить
+// мусорный выброс.
+func counterDeltas(endpointID int64, tokens map[string]string, previous, current map[string]trafficPair, at int64) []nodeapi.Sample {
 	samples := make([]nodeapi.Sample, 0, len(current))
-	at := time.Now().Unix()
 	for keyID, pair := range current {
 		token := tokens[keyID]
 		if token == "" {
@@ -208,6 +250,8 @@ func deltas(endpointID int64, tokens map[string]string, previous, current map[st
 	return samples
 }
 
+// linkIsUp понимает все формы поля link, которые встречаются у движков:
+// bool, 0/1 и строку состояния.
 func linkIsUp(raw json.RawMessage) bool {
 	value := strings.TrimSpace(string(raw))
 	if value == "" || value == "null" || value == "false" || value == "0" || value == `""` {
@@ -218,7 +262,15 @@ func linkIsUp(raw json.RawMessage) bool {
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
-		return strings.TrimSpace(text) != "" && !strings.EqualFold(text, "down") && !strings.EqualFold(text, "connecting") && !strings.EqualFold(text, "false")
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return false
+		}
+		switch strings.ToLower(trimmed) {
+		case "down", "connecting", "false", "closed":
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -230,5 +282,3 @@ func uint64ToInt64(value uint64) int64 {
 	}
 	return int64(value)
 }
-
-var _ = strconv.IntSize

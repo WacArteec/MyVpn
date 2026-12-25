@@ -1,15 +1,16 @@
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,7 +24,37 @@ import (
 const (
 	engineLogLimit = 5 * 1024 * 1024
 	stopTimeout    = 10 * time.Second
+	killTimeout    = 5 * time.Second
+	keysFileName   = "keys.txt"
+
+	// backoffJitterShare — доля задержки, добавляемая джиттером, чтобы
+	// несколько узлов не перезапускались синхронно.
+	backoffJitterShare = 0.2
 )
+
+// restartPolicy описывает политику перезапуска упавшего движка. Поля вынесены
+// в структуру, чтобы тесты не ждали реальные секунды экспоненты.
+type restartPolicy struct {
+	// Attempts — сколько подряд неудачных запусков терпим до состояния error.
+	Attempts int
+	// Base — задержка перед первым перезапуском, дальше удваивается до Max.
+	Base time.Duration
+	Max  time.Duration
+	// Stable — сколько движок должен прожить, чтобы счётчик попыток сбросился.
+	Stable time.Duration
+	// Jitter возвращает число в [0,1); им размывается задержка.
+	Jitter func() float64
+}
+
+func defaultRestartPolicy() restartPolicy {
+	return restartPolicy{
+		Attempts: 10,
+		Base:     time.Second,
+		Max:      time.Minute,
+		Stable:   60 * time.Second,
+		Jitter:   rand.Float64,
+	}
+}
 
 type managedEndpoint struct {
 	cfg nodeapi.EndpointConfig
@@ -49,11 +80,13 @@ type managedEndpoint struct {
 }
 
 type supervisor struct {
-	mu         sync.Mutex
-	stateDir   string
-	enginesDir string
-	logger     *slog.Logger
-	endpoints  map[int64]*managedEndpoint
+	mu          sync.Mutex
+	stateDir    string
+	enginesDir  string
+	logger      *slog.Logger
+	policy      restartPolicy
+	stopTimeout time.Duration
+	endpoints   map[int64]*managedEndpoint
 }
 
 func newSupervisor(stateDir, enginesDir string, logger *slog.Logger) *supervisor {
@@ -61,13 +94,17 @@ func newSupervisor(stateDir, enginesDir string, logger *slog.Logger) *supervisor
 		logger = slog.Default()
 	}
 	return &supervisor{
-		stateDir:   stateDir,
-		enginesDir: enginesDir,
-		logger:     logger,
-		endpoints:  make(map[int64]*managedEndpoint),
+		stateDir:    stateDir,
+		enginesDir:  enginesDir,
+		logger:      logger,
+		policy:      defaultRestartPolicy(),
+		stopTimeout: stopTimeout,
+		endpoints:   make(map[int64]*managedEndpoint),
 	}
 }
 
+// applyConfig приводит запущенные движки к желаемому состоянию панели.
+// Неизменившийся endpoint не трогается: туннель не рвётся.
 func (s *supervisor) applyConfig(config nodeapi.Config) {
 	desired := make(map[int64]nodeapi.EndpointConfig, len(config.Endpoints))
 	for _, endpoint := range config.Endpoints {
@@ -88,8 +125,13 @@ func (s *supervisor) applyConfig(config nodeapi.Config) {
 	}
 	s.mu.Unlock()
 
+	if len(removed) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	s.stopEndpoints(ctx, removed)
+	cancel()
 	for _, endpoint := range removed {
-		s.stopEndpoint(endpoint)
 		if err := os.RemoveAll(endpoint.dir); err != nil {
 			s.logger.Warn("не удалось удалить каталог endpoint", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "error", err)
 		}
@@ -110,13 +152,20 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 			state: nodeapi.StateStopped,
 		}
 		s.endpoints[config.ID] = endpoint
-	} else {
-		endpoint.cfg = config
 	}
-	mainChanged := !endpoint.initialized || endpoint.configHash != configHash
+	previous := endpoint.cfg
+	endpoint.cfg = config
+	// Смена движка или имени файла требует перезапуска даже при том же теле
+	// конфигурации: изменилась командная строка процесса.
+	mainChanged := !endpoint.initialized || endpoint.configHash != configHash ||
+		previous.Engine != config.Engine || previous.ConfigName != config.ConfigName
 	keysChanged := !endpoint.initialized || endpoint.keysHash != keysHash
 	if mainChanged || keysChanged {
 		endpoint.revision++
+	}
+	if mainChanged {
+		// Новый конфиг — новая жизнь для счётчика перезапусков.
+		endpoint.restartCount = 0
 	}
 	revision := endpoint.revision
 	s.mu.Unlock()
@@ -131,7 +180,7 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 	}
 
 	if mainChanged {
-		s.stopEndpoint(endpoint)
+		s.stopEndpoint(context.Background(), endpoint)
 		if err := writePrivateFile(filepath.Join(endpoint.dir, config.ConfigName), []byte(config.ConfigBody)); err != nil {
 			s.setError(endpoint, fmt.Errorf("записать конфигурацию: %w", err))
 			return
@@ -141,7 +190,7 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 		endpoint.initialized = true
 		endpoint.revision = revision
 		s.mu.Unlock()
-		if err := s.writeKeys(endpoint, keysBody, keysHash, true); err != nil {
+		if err := s.writeKeys(endpoint, keysBody, keysHash, false); err != nil {
 			s.setError(endpoint, err)
 			return
 		}
@@ -152,12 +201,22 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 	if keysChanged {
 		if err := s.writeKeys(endpoint, keysBody, keysHash, true); err != nil {
 			s.setError(endpoint, err)
+			return
+		}
+		s.mu.Lock()
+		endpoint.revision = revision
+		failed := endpoint.state == nodeapi.StateError && endpoint.cmd == nil && !endpoint.stopping
+		s.mu.Unlock()
+		// Ключи обновились без перезапуска: движок мог остаться в error после
+		// исчерпания попыток, даём ему шанс подняться с новым набором ключей.
+		if failed {
+			s.startEndpoint(endpoint)
 		}
 	}
 }
 
 func (s *supervisor) writeKeys(endpoint *managedEndpoint, body []byte, hash [sha256.Size]byte, reload bool) error {
-	path := filepath.Join(endpoint.dir, "keys.txt")
+	path := filepath.Join(endpoint.dir, keysFileName)
 	if len(body) == 0 {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("удалить файл ключей: %w", err)
@@ -172,12 +231,19 @@ func (s *supervisor) writeKeys(endpoint *managedEndpoint, body []byte, hash [sha
 	cmd := endpoint.cmd
 	engine := endpoint.cfg.Engine
 	s.mu.Unlock()
-	if reload && cmd != nil && engine == "olcrtc" {
-		if err := cmd.Process.Signal(syscall.SIGHUP); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return fmt.Errorf("отправить SIGHUP: %w", err)
-		}
+
+	// SIGHUP перечитывает только файл ключей; конфигурацию так не обновить.
+	if !reload || cmd == nil || !engineReloadsKeys(engine) {
+		return nil
+	}
+	if err := signalProcess(cmd, syscall.SIGHUP); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("отправить SIGHUP: %w", err)
 	}
 	return nil
+}
+
+func engineReloadsKeys(engine string) bool {
+	return engine == "olcrtc"
 }
 
 func (s *supervisor) startEndpoint(endpoint *managedEndpoint) {
@@ -214,20 +280,17 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 		return
 	}
 	configPath := filepath.Join(endpoint.dir, endpoint.cfg.ConfigName)
-	var cmd *exec.Cmd
-	switch endpoint.cfg.Engine {
-	case "olcrtc":
-		cmd = exec.Command(enginePath, configPath)
-	case "hysteria":
-		cmd = exec.Command(enginePath, "server", "-c", configPath)
-	default:
+	cmd, err := engineCommand(endpoint.cfg.Engine, enginePath, configPath)
+	if err != nil {
 		_ = logFile.Close()
-		s.setErrorLocked(endpoint, fmt.Errorf("неизвестный движок %s", endpoint.cfg.Engine))
+		s.setErrorLocked(endpoint, err)
 		return
 	}
 	cmd.Dir = endpoint.dir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	// Своя группа процессов: SIGKILL по группе добивает и потомков движка.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		s.startFailedLocked(endpoint, fmt.Errorf("запустить движок %s: %w", endpoint.cfg.Engine, err))
@@ -240,21 +303,40 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 	endpoint.startedAt = time.Now()
 	endpoint.state = nodeapi.StateRunning
 	endpoint.err = ""
+	// hysteria не отдаёт состояние линка в /traffic, olcrtc отдаёт; для него
+	// link выставит сборщик статистики.
 	endpoint.link = endpoint.cfg.Engine == "hysteria"
-	s.logger.Info("движок запущен", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "state", endpoint.state)
+	s.logger.Info("движок запущен", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "pid", cmd.Process.Pid, "generation", endpoint.generation)
 	generation := endpoint.generation
 	done := endpoint.done
 	go s.watchEndpoint(endpoint, cmd, generation, done, logFile)
 }
 
+func engineCommand(engine, enginePath, configPath string) (*exec.Cmd, error) {
+	switch engine {
+	case "olcrtc":
+		return exec.Command(enginePath, configPath), nil
+	case "hysteria":
+		return exec.Command(enginePath, "server", "-c", configPath), nil
+	default:
+		return nil, fmt.Errorf("неизвестный движок %s", engine)
+	}
+}
+
 func (s *supervisor) watchEndpoint(endpoint *managedEndpoint, cmd *exec.Cmd, generation uint64, done chan struct{}, logFile *os.File) {
+	defer close(done)
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("паника в надзирателе движка", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+
 	err := cmd.Wait()
 	_ = logFile.Close()
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if endpoint.cmd != cmd || endpoint.generation != generation {
-		s.mu.Unlock()
-		close(done)
 		return
 	}
 	endpoint.cmd = nil
@@ -262,40 +344,45 @@ func (s *supervisor) watchEndpoint(endpoint *managedEndpoint, cmd *exec.Cmd, gen
 	if endpoint.stopping {
 		endpoint.state = nodeapi.StateStopped
 		endpoint.err = ""
-	} else {
-		if time.Since(endpoint.startedAt) >= 60*time.Second {
-			endpoint.restartCount = 0
-		}
-		endpoint.restartCount++
-		endpoint.state = nodeapi.StateError
-		endpoint.err = processError(err)
-		s.logger.Warn("движок завершился", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "state", endpoint.state, "error", endpoint.err)
-		s.scheduleRestartLocked(endpoint)
+		return
 	}
-	s.mu.Unlock()
-	close(done)
+	if time.Since(endpoint.startedAt) >= s.policy.Stable {
+		endpoint.restartCount = 0
+	}
+	endpoint.restartCount++
+	endpoint.state = nodeapi.StateError
+	endpoint.err = processError(err)
+	s.logger.Warn("движок завершился", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "code", endpoint.err, "attempt", endpoint.restartCount)
+	s.scheduleRestartLocked(endpoint)
 }
 
 func (s *supervisor) scheduleRestartLocked(endpoint *managedEndpoint) {
 	if endpoint.restartTimer != nil || endpoint.stopping || endpoint.cmd != nil {
 		return
 	}
-	shift := endpoint.restartCount - 1
-	if shift > 5 {
-		shift = 5
+	if endpoint.restartCount >= s.policy.Attempts {
+		// Дальше перезапускать бессмысленно: панель увидит error с причиной и
+		// пересоздаст endpoint или поправит конфиг.
+		endpoint.err = fmt.Sprintf("перезапуск прекращён после %d попыток: %s", endpoint.restartCount, endpoint.err)
+		endpoint.state = nodeapi.StateError
+		s.logger.Error("движок не поднимается, попытки исчерпаны", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "attempts", endpoint.restartCount, "error", endpoint.err)
+		return
 	}
-	delay := time.Second * time.Duration(1<<shift)
-	if delay > time.Minute {
-		delay = time.Minute
-	}
+	delay := backoffDelay(endpoint.restartCount, s.policy.Base, s.policy.Max, s.policy.Jitter)
 	revision := endpoint.revision
 	endpoint.restartTimer = time.AfterFunc(delay, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.logger.Error("паника при перезапуске движка", "endpoint_id", endpoint.cfg.ID, "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		endpoint.restartTimer = nil
 		if s.endpoints[endpoint.cfg.ID] != endpoint || endpoint.revision != revision || endpoint.cmd != nil || endpoint.stopping {
 			return
 		}
+		s.logger.Info("перезапуск движка", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "delay", delay)
 		s.startEndpointLocked(endpoint)
 	})
 }
@@ -304,11 +391,11 @@ func (s *supervisor) startFailedLocked(endpoint *managedEndpoint, err error) {
 	endpoint.state = nodeapi.StateError
 	endpoint.link = false
 	endpoint.err = err.Error()
-	if time.Since(endpoint.startedAt) >= 60*time.Second {
+	if time.Since(endpoint.startedAt) >= s.policy.Stable {
 		endpoint.restartCount = 0
 	}
 	endpoint.restartCount++
-	s.logger.Warn("не удалось запустить движок", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "state", endpoint.state, "error", endpoint.err)
+	s.logger.Warn("не удалось запустить движок", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "attempt", endpoint.restartCount, "error", endpoint.err)
 	s.scheduleRestartLocked(endpoint)
 }
 
@@ -321,18 +408,22 @@ func (s *supervisor) setError(endpoint *managedEndpoint, err error) {
 func (s *supervisor) setErrorLocked(endpoint *managedEndpoint, err error) {
 	endpoint.state = nodeapi.StateError
 	endpoint.err = err.Error()
-	s.logger.Warn("ошибка endpoint", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "state", endpoint.state, "error", endpoint.err)
+	s.logger.Warn("ошибка endpoint", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "error", endpoint.err)
 }
 
-func (s *supervisor) stopEndpoint(endpoint *managedEndpoint) {
+// stopEndpoint гасит движок: SIGTERM, ожидание, затем SIGKILL по группе.
+// Возвращается только после reap (cmd.Wait в надзирателе закрыл done).
+func (s *supervisor) stopEndpoint(ctx context.Context, endpoint *managedEndpoint) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	endpoint.revision++
 	if endpoint.restartTimer != nil {
 		endpoint.restartTimer.Stop()
 		endpoint.restartTimer = nil
 	}
-	cmd := endpoint.cmd
-	done := endpoint.done
+	cmd, done := endpoint.cmd, endpoint.done
 	endpoint.stopping = true
 	if cmd == nil {
 		endpoint.state = nodeapi.StateStopped
@@ -341,23 +432,10 @@ func (s *supervisor) stopEndpoint(endpoint *managedEndpoint) {
 	}
 	s.mu.Unlock()
 
-	if cmd == nil {
-		s.mu.Lock()
-		endpoint.stopping = false
-		s.mu.Unlock()
-		return
+	if cmd != nil {
+		stopProcess(ctx, cmd, done, s.stopTimeout, s.logger.With("endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine))
 	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		s.logger.Debug("SIGTERM не доставлен", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "error", err)
-	}
-	select {
-	case <-done:
-	case <-time.After(stopTimeout):
-		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			s.logger.Warn("SIGKILL не доставлен", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "error", err)
-		}
-		<-done
-	}
+
 	s.mu.Lock()
 	endpoint.stopping = false
 	endpoint.state = nodeapi.StateStopped
@@ -366,15 +444,94 @@ func (s *supervisor) stopEndpoint(endpoint *managedEndpoint) {
 	s.mu.Unlock()
 }
 
-func (s *supervisor) stopAll() {
+func stopProcess(ctx context.Context, cmd *exec.Cmd, done chan struct{}, timeout time.Duration, logger *slog.Logger) {
+	if cmd.Process == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = stopTimeout
+	}
+	if err := signalProcess(cmd, syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		logger.Debug("SIGTERM не доставлен", "error", err)
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		logger.Warn("движок не завершился по SIGTERM, отправляю SIGKILL")
+	case <-ctx.Done():
+		logger.Warn("остановка по дедлайну, отправляю SIGKILL", "error", ctx.Err())
+	}
+	if err := signalProcess(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		logger.Warn("SIGKILL не доставлен", "error", err)
+	}
+	// Ждём reap, но не бесконечно: cmd.Wait может зависнуть на осиротевшем
+	// потомке, который держит пайпы.
+	select {
+	case <-done:
+	case <-time.After(killTimeout):
+		logger.Error("движок не завершился после SIGKILL")
+	}
+}
+
+// signalProcess бьёт по группе процессов движка, если она своя.
+func signalProcess(cmd *exec.Cmd, sig syscall.Signal) error {
+	if cmd.Process == nil {
+		return os.ErrProcessDone
+	}
+	pid := cmd.Process.Pid
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+		if err := syscall.Kill(-pid, sig); err == nil || errors.Is(err, syscall.ESRCH) {
+			if err == nil {
+				return nil
+			}
+			return os.ErrProcessDone
+		}
+	}
+	return cmd.Process.Signal(sig)
+}
+
+func (s *supervisor) stopAll(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	endpoints := make([]*managedEndpoint, 0, len(s.endpoints))
 	for _, endpoint := range s.endpoints {
 		endpoints = append(endpoints, endpoint)
 	}
 	s.mu.Unlock()
+	s.stopEndpoints(ctx, endpoints)
+}
+
+// stopEndpoints гасит набор движков параллельно: последовательная остановка
+// нескольких endpoint'ов не уложилась бы в общий дедлайн.
+func (s *supervisor) stopEndpoints(ctx context.Context, endpoints []*managedEndpoint) {
+	var wg sync.WaitGroup
 	for _, endpoint := range endpoints {
-		s.stopEndpoint(endpoint)
+		wg.Add(1)
+		go func(endpoint *managedEndpoint) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					s.logger.Error("паника при остановке движка", "endpoint_id", endpoint.cfg.ID, "panic", r, "stack", string(debug.Stack()))
+				}
+			}()
+			s.stopEndpoint(ctx, endpoint)
+		}(endpoint)
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		s.logger.Warn("остановка движков не уложилась в дедлайн", "error", ctx.Err())
 	}
 }
 
@@ -460,9 +617,10 @@ func openEngineLog(dir string) (*os.File, error) {
 	return file, nil
 }
 
+// writePrivateFile пишет файл атомарно и с правами 0600: в нём секреты.
 func writePrivateFile(path string, body []byte) error {
 	dir := filepath.Dir(path)
-	file, err := os.CreateTemp(dir, ".agent-* ")
+	file, err := os.CreateTemp(dir, ".agent-*")
 	if err != nil {
 		return fmt.Errorf("создать временный файл: %w", err)
 	}
@@ -513,5 +671,39 @@ func processError(err error) string {
 	return err.Error()
 }
 
-var _ = io.Discard
-var _ = signal.Ignore
+// backoffDelay — экспоненциальная задержка с джиттером. attempt нумеруется с 1,
+// поэтому первый перезапуск ждёт base. jitter == nil даёт чистую экспоненту
+// (нужно тестам), иначе к задержке добавляется до backoffJitterShare сверху.
+func backoffDelay(attempt int, base, limit time.Duration, jitter func() float64) time.Duration {
+	if base <= 0 {
+		base = time.Second
+	}
+	if limit <= 0 {
+		limit = base
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := base
+	for i := 1; i < attempt; i++ {
+		if delay >= limit/2 {
+			delay = limit
+			break
+		}
+		delay *= 2
+	}
+	if delay > limit {
+		delay = limit
+	}
+	if jitter == nil {
+		return delay
+	}
+	share := jitter()
+	if share < 0 {
+		share = 0
+	}
+	if share > 1 {
+		share = 1
+	}
+	return delay + time.Duration(float64(delay)*backoffJitterShare*share)
+}

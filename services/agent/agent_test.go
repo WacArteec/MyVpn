@@ -3,36 +3,48 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestSupervisorClientAndKeyReload(t *testing.T) {
-	stateDir := t.TempDir()
-	enginesDir := t.TempDir()
-	hupFile := filepath.Join(t.TempDir(), "hup")
-	t.Setenv("HUP_FILE", hupFile)
+func TestNodeAgentReportsHeartbeatAndUsage(t *testing.T) {
+	silenceLogs(t)
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
 
-	var heartbeats atomic.Int32
-	var usages atomic.Int32
-	config := nodeapi.Config{Endpoints: []nodeapi.EndpointConfig{{
-		ID:          42,
-		Engine:      "olcrtc",
-		ConfigName:  "olcrtc.yaml",
-		ConfigBody:  "mode: srv\n",
-		KeysFile:    []string{"aa"},
-		StatsAddr:   "127.0.0.1:1",
-		Credentials: []nodeapi.Credential{{Token: "token-a", KeyID: "aa"}},
-	}}}
+	var polls atomic.Int32
+	statsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up, down := 100, 200
+		if polls.Add(1) > 1 {
+			up, down = 150, 260
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"link": true,
+			"keys": map[string]any{"aa": map[string]int{"up": up, "down": down}},
+		})
+	}))
+	defer statsServer.Close()
+
+	endpoint := olcrtcEndpoint(1, "mode: srv\n")
+	endpoint.StatsAddr = statsServer.Listener.Addr().String()
+	config := configOf(endpoint)
+
+	var mu sync.Mutex
+	var heartbeats []map[string]any
+	var usages []nodeapi.Usage
 	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer node-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -42,12 +54,24 @@ func TestSupervisorClientAndKeyReload(t *testing.T) {
 		case nodeapi.PathConfig:
 			_ = json.NewEncoder(w).Encode(config)
 		case nodeapi.PathHeartbeat:
-			heartbeats.Add(1)
-			_, _ = io.Copy(io.Discard, r.Body)
+			var beat map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&beat); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			heartbeats = append(heartbeats, beat)
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		case nodeapi.PathUsage:
-			usages.Add(1)
-			_, _ = io.Copy(io.Discard, r.Body)
+			var usage nodeapi.Usage
+			if err := json.NewDecoder(r.Body).Decode(&usage); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			usages = append(usages, usage)
+			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
@@ -55,87 +79,151 @@ func TestSupervisorClientAndKeyReload(t *testing.T) {
 	}))
 	defer panel.Close()
 
-	client := newPanelClient(panel.URL, "node-token")
-	got, err := client.FetchConfig(context.Background())
-	if err != nil {
-		t.Fatalf("FetchConfig() error = %v", err)
-	}
-	if len(got.Endpoints) != 1 || got.Endpoints[0].ID != 42 {
-		t.Fatalf("FetchConfig() = %+v", got)
-	}
-	if err := client.SendHeartbeat(context.Background(), nodeapi.Heartbeat{}); err != nil {
-		t.Fatalf("SendHeartbeat() error = %v", err)
-	}
-	if err := client.SendUsage(context.Background(), nodeapi.Usage{Samples: []nodeapi.Sample{{EndpointID: 42, Token: "token-a"}}}); err != nil {
-		t.Fatalf("SendUsage() error = %v", err)
-	}
-	if heartbeats.Load() != 1 || usages.Load() != 1 {
-		t.Fatalf("panel requests: heartbeats=%d usages=%d", heartbeats.Load(), usages.Load())
+	node, err := newNodeAgent(Options{PanelURL: panel.URL, Token: "node-token", StateDir: stateDir, EnginesDir: enginesDir})
+	require.NoError(t, err)
+	node.intervals = intervals{config: 20 * time.Millisecond, usage: 20 * time.Millisecond, heartbeat: 20 * time.Millisecond}
+
+	baseline := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- node.run(ctx) }()
+
+	waitFor(t, "отчёт usage с дельтой", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return usageTotal(usages) >= 50
+	})
+	waitFor(t, "heartbeat", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(heartbeats) >= 2
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("агент не остановился по отмене контекста")
 	}
 
-	writeEngineScript(t, filepath.Join(enginesDir, "olcrtc"))
-	sup := newSupervisor(stateDir, enginesDir, slog.Default())
-	sup.applyConfig(got)
+	mu.Lock()
+	require.NotEmpty(t, heartbeats)
+	online := heartbeats[0]
+	final := heartbeats[len(heartbeats)-1]
+	up, down := usageSums(usages)
+	mu.Unlock()
 
-	endpointDir := filepath.Join(stateDir, "42")
-	configPath := filepath.Join(endpointDir, "olcrtc.yaml")
-	keysPath := filepath.Join(endpointDir, "keys.txt")
-	if body, err := os.ReadFile(configPath); err != nil || string(body) != "mode: srv\n" {
-		t.Fatalf("config file = %q, error = %v", body, err)
-	}
-	if body, err := os.ReadFile(keysPath); err != nil || string(body) != "aa\n" {
-		t.Fatalf("keys file = %q, error = %v", body, err)
-	}
-	if info, err := os.Stat(keysPath); err != nil || info.Mode().Perm() != 0o600 {
-		if err != nil {
-			t.Fatalf("stat keys file: %v", err)
-		}
-		t.Fatalf("keys file permissions = %o", info.Mode().Perm())
-	}
-	if states := sup.states(); len(states) != 1 || states[0].State != nodeapi.StateRunning {
-		t.Fatalf("running states = %+v", states)
-	}
+	assert.Equal(t, setting.Version, online["version"])
+	assert.Equal(t, nodeStatusOnline, online["status"], "первый heartbeat сообщает рабочий узел")
+	assert.GreaterOrEqual(t, online["uptime"], float64(0))
+	assert.Equal(t, int64(50), up, "up-дельта считается между опросами")
+	assert.Equal(t, int64(60), down)
 
-	updated := got
-	updated.Endpoints[0].KeysFile = []string{"bb"}
-	sup.applyConfig(updated)
-	waitForFile(t, hupFile)
-	if body, err := os.ReadFile(keysPath); err != nil || string(body) != "bb\n" {
-		t.Fatalf("updated keys file = %q, error = %v", body, err)
-	}
+	endpoints, ok := online["endpoints"].([]any)
+	require.True(t, ok)
+	require.Len(t, endpoints, 1)
+	reported := endpoints[0].(map[string]any)
+	assert.Equal(t, float64(1), reported["id"])
+	assert.Equal(t, nodeapi.StateRunning, reported["state"])
 
-	sup.stopAll()
+	// Прощальный heartbeat фиксирует, что движки погашены.
+	finalEndpoints, ok := final["endpoints"].([]any)
+	require.True(t, ok)
+	require.Len(t, finalEndpoints, 1)
+	assert.Equal(t, nodeapi.StateStopped, finalEndpoints[0].(map[string]any)["state"])
 
-	missing := newSupervisor(t.TempDir(), t.TempDir(), slog.Default())
-	missing.applyConfig(got)
-	states := missing.states()
-	if len(states) != 1 || states[0].State != nodeapi.StateError {
-		t.Fatalf("missing engine states = %+v", states)
-	}
-	if states[0].Error != "движок olcrtc не найден в "+missing.enginesDir {
-		t.Fatalf("missing engine error = %q", states[0].Error)
+	markers.wait("term", 1)
+	// Клиенты держат idle-соединения к httptest-серверам: закрываем их, иначе
+	// счётчик горутин не покажет реальную картину.
+	node.client.http.CloseIdleConnections()
+	node.collector.client.CloseIdleConnections()
+	waitFor(t, "горутины циклов завершились", func() bool {
+		return runtime.NumGoroutine() <= baseline+3
+	})
+}
+
+func TestNodeAgentSurvivesUnavailablePanel(t *testing.T) {
+	silenceLogs(t)
+	newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "panel is down", http.StatusInternalServerError)
+	}))
+	defer panel.Close()
+
+	node, err := newNodeAgent(Options{PanelURL: panel.URL, Token: "node-token", StateDir: stateDir, EnginesDir: enginesDir})
+	require.NoError(t, err)
+	node.intervals = intervals{config: 10 * time.Millisecond, usage: 10 * time.Millisecond, heartbeat: 10 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- node.run(ctx) }()
+
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err, "недоступная панель не должна валить агент")
+	case <-time.After(10 * time.Second):
+		t.Fatal("агент не остановился")
 	}
 }
 
-func writeEngineScript(t *testing.T, path string) {
-	t.Helper()
-	const script = `#!/bin/sh
-trap 'printf hup > "$HUP_FILE"' HUP
-while :; do sleep 1; done
-`
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatalf("write engine script: %v", err)
+func TestNodeAgentValidatesOptions(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    Options
+		wantErr string
+	}{
+		{name: "без панели", opts: Options{Token: "t", StateDir: t.TempDir(), EnginesDir: t.TempDir()}, wantErr: "panel url is required"},
+		{name: "без токена", opts: Options{PanelURL: "http://x", StateDir: t.TempDir(), EnginesDir: t.TempDir()}, wantErr: "node token is required"},
+		{name: "без state-dir", opts: Options{PanelURL: "http://x", Token: "t", EnginesDir: t.TempDir()}, wantErr: "state directory is required"},
+		{name: "без engines-dir", opts: Options{PanelURL: "http://x", Token: "t", StateDir: t.TempDir()}, wantErr: "engines directory is required"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := newNodeAgent(test.opts)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), test.wantErr)
+		})
 	}
 }
 
-func waitForFile(t *testing.T, path string) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if body, err := os.ReadFile(path); err == nil && string(body) == "hup" {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+func TestNodeStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		states []nodeapi.EndpointState
+		want   string
+	}{
+		{name: "пусто", states: nil, want: nodeStatusEmpty},
+		{name: "всё работает", states: []nodeapi.EndpointState{{State: nodeapi.StateRunning}}, want: nodeStatusOnline},
+		{name: "ошибка", states: []nodeapi.EndpointState{{State: nodeapi.StateRunning}, {State: nodeapi.StateError}}, want: nodeStatusDegraded},
+		{name: "остановлен", states: []nodeapi.EndpointState{{State: nodeapi.StateStopped}}, want: nodeStatusDegraded},
 	}
-	t.Fatalf("SIGHUP marker %q was not written", path)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, nodeStatus(test.states))
+		})
+	}
+}
+
+func usageTotal(usages []nodeapi.Usage) int64 {
+	up, _ := usageSums(usages)
+	return up
+}
+
+func usageSums(usages []nodeapi.Usage) (int64, int64) {
+	var up, down int64
+	for _, usage := range usages {
+		for _, sample := range usage.Samples {
+			up += sample.Up
+			down += sample.Down
+		}
+	}
+	return up, down
 }

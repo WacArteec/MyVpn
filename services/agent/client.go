@@ -49,7 +49,9 @@ func (c *panelClient) FetchConfig(ctx context.Context) (nodeapi.Config, error) {
 	return config, nil
 }
 
-func (c *panelClient) SendHeartbeat(ctx context.Context, heartbeat nodeapi.Heartbeat) error {
+// SendHeartbeat отправляет heartbeat как есть. Принимается any, чтобы агент мог
+// добавить к контрактному heartbeat диагностические поля (аптайм, статус).
+func (c *panelClient) SendHeartbeat(ctx context.Context, heartbeat any) error {
 	if err := c.doJSON(ctx, http.MethodPost, nodeapi.PathHeartbeat, heartbeat, nil); err != nil {
 		return fmt.Errorf("send node heartbeat: %w", err)
 	}
