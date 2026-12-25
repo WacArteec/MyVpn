@@ -29,6 +29,23 @@ func TestHumanBytes(t *testing.T) {
 	}
 }
 
+// escape закрывает только разметочные символы: кавычки в имени устройства или
+// в названии сервиса остаются как их видит пользователь.
+func TestEscapeKeepsQuotes(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"plain", "plain"},
+		{"a<b>&c", "a&lt;b&gt;&amp;c"},
+		{`ООО "Ромашка" & 'Ко'`, `ООО "Ромашка" &amp; 'Ко'`},
+		{"&lt;", "&amp;lt;"},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, escape(tt.in), tt.in)
+	}
+}
+
 func TestSplitText(t *testing.T) {
 	tests := []struct {
 		name  string

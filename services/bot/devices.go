@@ -72,7 +72,8 @@ func (h *handler) liveDevices(ctx context.Context, userID int64) ([]*subscriptio
 	return live, nil
 }
 
-// quota — для показа; сам лимит проверяет services/subscription при создании.
+// quota показывает активные подписки: именно этот счётчик использует сервис
+// services/subscription при фактическом создании устройства.
 func quota(ctx context.Context, userID int64) (used, limit int64, err error) {
 	used, err = submodel.CountByUser(ctx, userID)
 	if err != nil {

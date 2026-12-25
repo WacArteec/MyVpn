@@ -2,7 +2,6 @@ package bot
 
 import (
 	"fmt"
-	"html"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +15,12 @@ const (
 	MAX_LABEL_LEN   = 64
 )
 
-func escape(s string) string { return html.EscapeString(s) }
+// Telegram HTML требует закрывать только &, < и >: кавычки в текстовом узле
+// безопасны, а html.EscapeString превращает их в сущности, которых парсер
+// Bot API может не знать. Порядок замен важен: & закрывается первым.
+var htmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func escape(s string) string { return htmlEscaper.Replace(s) }
 
 // textLen считает длину в единицах UTF-16 — это строже подсчёта символов.
 func textLen(s string) int {
