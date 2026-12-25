@@ -55,6 +55,12 @@ type ServerSpec struct {
 	// verbatim; engines differ (hysteria compares the value, olcrtc has no
 	// counters authentication at all). Empty when the endpoint wants no header.
 	StatsToken string
+	// TLSNames are the names a self-signed certificate must carry. hysteria
+	// picks its certificate by the client's SNI and fails the handshake with
+	// "tls: internal error" when nothing matches, so a name-less pair makes the
+	// endpoint unreachable even though the client runs with insecure=1. Empty
+	// means the engine needs no certificate of ours.
+	TLSNames []string
 }
 
 // ServerOptions is what the node decides, not the panel: the loopback address

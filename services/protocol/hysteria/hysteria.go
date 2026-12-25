@@ -237,7 +237,31 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 		ConfigBody: string(body),
 		StatsAddr:  statsAddr,
 		StatsToken: statsToken,
+		TLSNames:   certNames(c, server.TLS != nil),
 	}, nil
+}
+
+// certNames lists the names the node's self-signed certificate must carry: the
+// client sends SNI to the engine, and hysteria's TLS stack fails the handshake
+// when no certificate matches, so the pair is useless without exactly the
+// names the client will ask for.
+func certNames(c *Config, selfSigned bool) []string {
+	if !selfSigned {
+		return nil
+	}
+	names := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	for _, name := range []string{c.Domain, c.SNI} {
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
 }
 
 func parseConfig(raw json.RawMessage) (*Config, error) {

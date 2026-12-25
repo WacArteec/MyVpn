@@ -233,7 +233,7 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 		}
 		// Сертификат нужен до старта движка: конфигурация самоподписанного
 		// hysteria ссылается на файлы, которых у нового endpoint'а ещё нет.
-		if err := ensureEndpointTLS(endpoint.dir, config.ConfigBody); err != nil {
+		if err := ensureEndpointTLS(endpoint.dir, config.TLSNames); err != nil {
 			s.setError(endpoint, fmt.Errorf("подготовить сертификат: %w", err))
 			return
 		}

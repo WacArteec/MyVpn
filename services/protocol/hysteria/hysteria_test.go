@@ -129,6 +129,11 @@ func TestServerSelfSignedUsesTLSFiles(t *testing.T) {
 	if cfg.Masquerade != nil {
 		t.Fatalf("masquerade must be omitted when no url is configured")
 	}
+	// Агент выпускает сертификат по этому списку: SNI клиента обязан быть в SAN,
+	// иначе hysteria рвёт рукопожатие внутренней ошибкой TLS.
+	if len(spec.TLSNames) != 1 || spec.TLSNames[0] != "hy.cu3rd.ru" {
+		t.Fatalf("TLSNames = %v, want the endpoint domain", spec.TLSNames)
+	}
 }
 
 // ACME-путь остаётся для endpoint'а с настоящим доменом.
