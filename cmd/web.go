@@ -50,7 +50,12 @@ func runWeb(ctx context.Context, logLevel string) error {
 
 	manager := auth.NewManager(keyring, crypto.NewSigner(setting.SecretKey))
 	subs := subscription.New(keyring)
-	handlers := routers.New(manager, subs, web.NewRenderer(), keyring)
+	renderer := web.NewRenderer()
+	// Битый шаблон должен валить старт, а не первый запрос пользователя.
+	if err := renderer.ValidateAll(); err != nil {
+		return fmt.Errorf("templates: %w", err)
+	}
+	handlers := routers.New(manager, subs, renderer, keyring)
 
 	server := &http.Server{
 		Addr:              setting.HTTPAddr,

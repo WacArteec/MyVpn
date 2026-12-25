@@ -2,9 +2,12 @@ package web
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -34,6 +37,58 @@ type Renderer struct {
 // NewRenderer builds the renderer over the embedded templates.
 func NewRenderer() *Renderer {
 	return &Renderer{fsys: Templates(), funcs: templateFuncs()}
+}
+
+// Validate parses a page together with the layout and the partials, without
+// executing it. Broken template syntax then fails at startup instead of on the
+// first unlucky request.
+func (r *Renderer) Validate(page string) error {
+	_, err := template.New("layout.html").Funcs(r.funcs).ParseFS(r.fsys, "layout.html", "partials/*.html", page)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", page, err)
+	}
+	return nil
+}
+
+// Pages lists the page templates, that is every html file outside layout.html
+// and partials.
+func (r *Renderer) Pages() ([]string, error) {
+	var pages []string
+	err := fs.WalkDir(r.fsys, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || filepath.Ext(path) != ".html" {
+			return nil
+		}
+		if path == "layout.html" || strings.HasPrefix(path, "partials/") {
+			return nil
+		}
+		pages = append(pages, path)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk templates: %w", err)
+	}
+	sort.Strings(pages)
+	return pages, nil
+}
+
+// ValidateAll checks every page in the binary.
+func (r *Renderer) ValidateAll() error {
+	pages, err := r.Pages()
+	if err != nil {
+		return err
+	}
+	if len(pages) == 0 {
+		return errors.New("в бинаре нет ни одного шаблона страницы")
+	}
+	for _, page := range pages {
+		if err := r.Validate(page); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Render writes the full page: layout plus the named page file.
@@ -75,6 +130,7 @@ func templateFuncs() template.FuncMap {
 		"default":   func(v, def string) string { return firstNonEmpty(v, def) },
 		"lower":     strings.ToLower,
 		"upper":     strings.ToUpper,
+		"asset":     Asset,
 		"hasPrefix": strings.HasPrefix,
 		"join":      strings.Join,
 		"truncate":  truncate,

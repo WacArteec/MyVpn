@@ -72,7 +72,15 @@ func (h *Handlers) Router() http.Handler {
 func staticHandler() http.Handler {
 	files := http.FileServer(http.FS(web.Public()))
 	return http.StripPrefix("/static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		// Ссылки на статику строятся через web.Asset: в них зашит хеш содержимого,
+		// поэтому такой файл можно кешировать навсегда. Запрос без ?v — это
+		// favicon или чужой хотлинк: держим короткий кеш, чтобы подмена файла
+		// всё-таки доехала до клиента.
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+		}
 		files.ServeHTTP(w, r)
 	}))
 }
