@@ -1,0 +1,264 @@
+package agent
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func olcrtcEndpoint(id int64, body string) nodeapi.EndpointConfig {
+	return nodeapi.EndpointConfig{
+		ID:          id,
+		Name:        "test",
+		Engine:      "olcrtc",
+		ConfigName:  "olcrtc.yaml",
+		ConfigBody:  body,
+		KeysFile:    []string{"aa"},
+		StatsAddr:   "127.0.0.1:1",
+		Credentials: []nodeapi.Credential{{Token: "token-a", KeyID: "aa"}},
+	}
+}
+
+func configOf(endpoints ...nodeapi.EndpointConfig) nodeapi.Config {
+	return nodeapi.Config{Node: "n-1", Endpoints: endpoints}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("не дождались: %s", what)
+}
+
+func TestBackoffDelay(t *testing.T) {
+	tests := []struct {
+		name    string
+		attempt int
+		base    time.Duration
+		limit   time.Duration
+		jitter  func() float64
+		want    time.Duration
+	}{
+		{name: "первый", attempt: 1, base: time.Second, limit: time.Minute, want: time.Second},
+		{name: "третий", attempt: 3, base: time.Second, limit: time.Minute, want: 4 * time.Second},
+		{name: "потолок", attempt: 9, base: time.Second, limit: time.Minute, want: time.Minute},
+		{name: "нулевая попытка", attempt: 0, base: time.Second, limit: time.Minute, want: time.Second},
+		{name: "нулевая база", attempt: 2, base: 0, limit: time.Minute, want: 2 * time.Second},
+		{name: "нулевой лимит", attempt: 4, base: time.Second, limit: 0, want: time.Second},
+		{name: "джиттер ноль", attempt: 2, base: time.Second, limit: time.Minute, jitter: func() float64 { return 0 }, want: 2 * time.Second},
+		{name: "джиттер максимум", attempt: 2, base: time.Second, limit: time.Minute, jitter: func() float64 { return 1 }, want: 2400 * time.Millisecond},
+		{name: "джиттер половина", attempt: 4, base: time.Second, limit: time.Minute, jitter: func() float64 { return 0.5 }, want: 8800 * time.Millisecond},
+		{name: "джиттер вне диапазона", attempt: 1, base: time.Second, limit: time.Minute, jitter: func() float64 { return -3 }, want: time.Second},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := backoffDelay(test.attempt, test.base, test.limit, test.jitter)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestSupervisorKeepsTunnelWhenEndpointUnchanged(t *testing.T) {
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	endpoint := olcrtcEndpoint(7, "mode: srv\n")
+	sup.applyConfig(configOf(endpoint))
+	markers.wait("start", 1)
+
+	before := sup.snapshots()
+	require.Len(t, before, 1)
+	require.Equal(t, nodeapi.StateRunning, before[0].state)
+
+	// Тот же конфиг, изменилось только поле, которое движку не важно.
+	same := endpoint
+	same.StatsAddr = "127.0.0.2:2"
+	sup.applyConfig(configOf(same))
+
+	time.Sleep(150 * time.Millisecond)
+	after := sup.snapshots()
+	require.Len(t, after, 1)
+	assert.Equal(t, 1, markers.count("start"), "движок не должен перезапускаться")
+	assert.Equal(t, before[0].generation, after[0].generation)
+	assert.Equal(t, nodeapi.StateRunning, after[0].state)
+}
+
+func TestSupervisorReloadsKeysWithSIGHUP(t *testing.T) {
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	endpoint := olcrtcEndpoint(9, "mode: srv\n")
+	sup.applyConfig(configOf(endpoint))
+	markers.wait("start", 1)
+
+	updated := endpoint
+	updated.KeysFile = []string{"aa", "bb"}
+	sup.applyConfig(configOf(updated))
+
+	markers.wait("hup", 1)
+	assert.Equal(t, 1, markers.count("start"), "смена ключей не перезапускает движок")
+	keys, err := os.ReadFile(filepath.Join(stateDir, "9", keysFileName))
+	require.NoError(t, err)
+	assert.Equal(t, "aa\nbb\n", string(keys))
+}
+
+func TestSupervisorRestartsOnConfigChange(t *testing.T) {
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	endpoint := olcrtcEndpoint(11, "mode: srv\n")
+	sup.applyConfig(configOf(endpoint))
+	markers.wait("start", 1)
+	before := sup.snapshots()
+
+	changed := endpoint
+	changed.ConfigBody = "mode: srv\nextra: true\n"
+	sup.applyConfig(configOf(changed))
+
+	markers.wait("start", 2)
+	after := sup.snapshots()
+	require.Len(t, after, 1)
+	assert.Greater(t, after[0].generation, before[0].generation)
+	assert.Equal(t, nodeapi.StateRunning, after[0].state)
+
+	body, err := os.ReadFile(filepath.Join(stateDir, "11", "olcrtc.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, "mode: srv\nextra: true\n", string(body))
+}
+
+func TestSupervisorGivesUpAfterRestartLimit(t *testing.T) {
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeCrashEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	sup.policy = restartPolicy{Attempts: 3, Base: 20 * time.Millisecond, Max: 40 * time.Millisecond, Stable: time.Hour}
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	sup.applyConfig(configOf(olcrtcEndpoint(3, "mode: srv\n")))
+
+	waitFor(t, "переход в error после лимита попыток", func() bool {
+		states := sup.states()
+		return len(states) == 1 && strings.Contains(states[0].Error, "перезапуск прекращён")
+	})
+
+	states := sup.states()
+	require.Len(t, states, 1)
+	assert.Equal(t, nodeapi.StateError, states[0].State)
+	assert.Contains(t, states[0].Error, "кодом 3")
+
+	starts := markers.count("start")
+	assert.Positive(t, starts)
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, starts, markers.count("start"), "после лимита перезапусков быть не должно")
+}
+
+func TestSupervisorKillsEngineThatIgnoresSIGTERM(t *testing.T) {
+	markers := newMarkerDir(t)
+	t.Setenv("ENGINE_IGNORE_TERM", "1")
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	sup.stopTimeout = 200 * time.Millisecond
+
+	sup.applyConfig(configOf(olcrtcEndpoint(5, "mode: srv\n")))
+	markers.wait("start", 1)
+	pid := readPID(t, markers.path)
+
+	started := time.Now()
+	sup.stopAll(context.Background())
+	elapsed := time.Since(started)
+
+	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "ждём таймаут перед SIGKILL")
+	assert.Less(t, elapsed, 5*time.Second)
+
+	states := sup.states()
+	require.Len(t, states, 1)
+	assert.Equal(t, nodeapi.StateStopped, states[0].State)
+
+	waitFor(t, "процесс добит", func() bool {
+		return syscall.Kill(pid, 0) != nil
+	})
+}
+
+func TestSupervisorRemovesEndpointAndDirectory(t *testing.T) {
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	sup.applyConfig(configOf(olcrtcEndpoint(21, "mode: srv\n")))
+	markers.wait("start", 1)
+	dir := filepath.Join(stateDir, "21")
+	require.DirExists(t, dir)
+
+	sup.applyConfig(nodeapi.Config{})
+	assert.Empty(t, sup.states())
+	assert.NoDirExists(t, dir)
+	markers.wait("term", 1)
+}
+
+func TestSupervisorReportsMissingEngine(t *testing.T) {
+	newMarkerDir(t)
+	sup := newSupervisor(t.TempDir(), t.TempDir(), testLogger())
+	sup.applyConfig(configOf(olcrtcEndpoint(1, "mode: srv\n")))
+
+	states := sup.states()
+	require.Len(t, states, 1)
+	assert.Equal(t, nodeapi.StateError, states[0].State)
+	assert.Equal(t, "движок olcrtc не найден в "+sup.enginesDir, states[0].Error)
+}
+
+func TestSupervisorRejectsUnsafeConfigName(t *testing.T) {
+	newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "olcrtc"))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	endpoint := olcrtcEndpoint(2, "mode: srv\n")
+	endpoint.ConfigName = "../escape.yaml"
+	sup.applyConfig(configOf(endpoint))
+
+	states := sup.states()
+	require.Len(t, states, 1)
+	assert.Equal(t, nodeapi.StateError, states[0].State)
+	assert.Contains(t, states[0].Error, "недопустимое имя файла конфигурации")
+}
+
+func readPID(t *testing.T, dir string) int {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(dir, "pid"))
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
+	require.NoError(t, err)
+	return pid
+}

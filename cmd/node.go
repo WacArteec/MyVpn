@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"os/signal"
+	"syscall"
 
 	"git.cu3rd.ru/cu3rd/vpn/services/agent"
 
@@ -19,6 +21,10 @@ var nodeCommand = &cli.Command{
 	},
 	Action: func(ctx context.Context, cmd *cli.Command) error {
 		setupLogger(cmd.String("log-level"))
+		// SIGTERM от k8s и Ctrl-C дают агенту время погасить движки штатно,
+		// чтобы туннель не оборвался вместе с процессом.
+		ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
 		return agent.Run(ctx, agent.Options{
 			PanelURL:   cmd.String("panel"),
 			Token:      cmd.String("token"),
