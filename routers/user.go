@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -43,6 +44,11 @@ func mountUser(h *Handlers, r chi.Router) {
 	r.Post("/account/telegram/unlink", h.requireUser(h.unlinkTelegram))
 }
 
+type dashboardSubscription struct {
+	View *subservice.View
+	QR   template.URL
+}
+
 type dashboardPage struct {
 	web.Base
 	TotalDevices  int
@@ -50,6 +56,7 @@ type dashboardPage struct {
 	Traffic24     int64
 	Traffic30     int64
 	Online        []*subservice.View
+	Subscriptions []dashboardSubscription
 	EndpointCount int
 }
 
@@ -78,10 +85,21 @@ func (h *Handlers) dashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	online := make([]*subservice.View, 0, len(views))
+	subs := make([]dashboardSubscription, 0, len(views))
 	for _, view := range views {
 		if view.Online {
 			online = append(online, view)
 		}
+		item := dashboardSubscription{View: view}
+		if view.Client.URI != "" {
+			qr, err := qrDataURL(view.Client.URI)
+			if err != nil {
+				h.serverError(w, r, "создать QR-код", err)
+				return
+			}
+			item.QR = qr
+		}
+		subs = append(subs, item)
 	}
 	data := dashboardPage{
 		Base:          h.base(w, r, "Обзор", "dashboard"),
@@ -90,6 +108,7 @@ func (h *Handlers) dashboard(w http.ResponseWriter, r *http.Request) {
 		Traffic24:     traffic24,
 		Traffic30:     traffic30,
 		Online:        online,
+		Subscriptions: subs,
 		EndpointCount: len(endpoints),
 	}
 	h.render(w, r, "user/dashboard.html", data)
@@ -157,7 +176,7 @@ type devicePage struct {
 	web.Base
 	View        *subservice.View
 	Client      protocol.Client
-	QR          string
+	QR          template.URL
 	Sessions    []*usage.Session
 	TrafficUp   int64
 	TrafficDown int64
@@ -174,24 +193,19 @@ func (h *Handlers) device(w http.ResponseWriter, r *http.Request) {
 		h.handleSubscriptionError(w, r, err)
 		return
 	}
-	client, err := h.Subs.Client(r.Context(), view.Sub)
-	if err != nil {
-		h.serverError(w, r, "подготовить конфигурацию устройства", err)
-		return
-	}
+	client := view.Client
 	sessions, err := usage.Sessions(r.Context(), id, 20)
 	if err != nil {
 		h.serverError(w, r, "получить сессии устройства", err)
 		return
 	}
-	qr := ""
+	qr := template.URL("")
 	if client.URI != "" {
-		png, err := qrcode.Encode(client.URI, qrcode.Medium, 256)
+		qr, err = qrDataURL(client.URI)
 		if err != nil {
 			h.serverError(w, r, "создать QR-код", err)
 			return
 		}
-		qr = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
 	}
 	data := devicePage{
 		Base:        h.base(w, r, view.Sub.Label, "devices"),
@@ -535,4 +549,15 @@ func (h *Handlers) handleSubscriptionError(w http.ResponseWriter, r *http.Reques
 func (h *Handlers) serverError(w http.ResponseWriter, r *http.Request, operation string, err error) {
 	slog.ErrorContext(r.Context(), operation, "error", err)
 	h.fail(w, r, http.StatusInternalServerError, "Не удалось "+operation)
+}
+
+// qrDataURL рисует QR-код для импортируемой ссылки один раз для всех экранов.
+// Тип template.URL снимает экранирование data:-ссылки в шаблоне: QR строится
+// на сервере из собственной строки, а не из пользовательского ввода.
+func qrDataURL(uri string) (template.URL, error) {
+	png, err := qrcode.Encode(uri, qrcode.Medium, 256)
+	if err != nil {
+		return "", err
+	}
+	return template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(png)), nil
 }

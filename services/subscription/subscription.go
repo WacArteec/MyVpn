@@ -42,6 +42,9 @@ type View struct {
 	EndpointName string
 	Protocol     string
 	Online       bool
+	// Client — импортируемая форма учётных данных. Заполняется для
+	// пользовательских выборок; админский список секреты не расшифровывает.
+	Client protocol.Client
 }
 
 // Service holds the dependencies of the use case.
@@ -106,7 +109,14 @@ func (s *Service) List(ctx context.Context, ownerID int64) ([]*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.views(ctx, subs)
+	views, err := s.views(ctx, subs)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.attachClients(ctx, views); err != nil {
+		return nil, err
+	}
+	return views, nil
 }
 
 // ListAll returns a page of every credential in the panel, for the admin view.
@@ -133,6 +143,9 @@ func (s *Service) Get(ctx context.Context, actor *user.User, id int64) (*View, e
 	}
 	views, err := s.views(ctx, []*subscription.Subscription{sub})
 	if err != nil {
+		return nil, err
+	}
+	if err := s.attachClients(ctx, views); err != nil {
 		return nil, err
 	}
 	return views[0], nil
@@ -218,6 +231,20 @@ func (s *Service) views(ctx context.Context, subs []*subscription.Subscription) 
 		})
 	}
 	return out, nil
+}
+
+// attachClients fills the importable form of every view. Список устройств
+// маленький (по лимиту на аккаунт), поэтому расшифровка на лету дешевле, чем
+// отдельный запрос из каждого экрана.
+func (s *Service) attachClients(ctx context.Context, views []*View) error {
+	for _, view := range views {
+		client, err := s.Client(ctx, view.Sub)
+		if err != nil {
+			return err
+		}
+		view.Client = client
+	}
+	return nil
 }
 
 func defaultLabel(n int64) string { return fmt.Sprintf("Устройство %d", n+1) }

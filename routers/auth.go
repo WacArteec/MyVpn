@@ -12,6 +12,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
+	"git.cu3rd.ru/cu3rd/vpn/web"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -23,24 +24,53 @@ func init() { RegisterMount(mountAuth) }
 
 func mountAuth(h *Handlers, r chi.Router) {
 	r.Get("/auth/login", h.login)
+	// /auth/start отделён от /auth/login намеренно: страница входа не должна
+	// сразу отправлять в провайдера, иначе после выхода SSO молча входит снова.
+	r.Get("/auth/start", h.start)
 	r.Get("/auth/callback", h.callback)
+	r.Get("/auth/logged-out", h.loggedOut)
 	r.Post("/auth/logout", h.logout)
 	r.Get("/invite/{token}", h.acceptInvite)
 }
 
-// login sends the browser to the identity provider.
+// authPage is the data of the login and logout screens.
+type authPage struct {
+	web.Base
+	Next string
+}
+
+// login shows the login page, or sends an already signed-in account to next.
 func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
-	if u := actor(r); u != nil {
-		http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+	next := safeNext(r.URL.Query().Get("next"))
+	if actor(r) != nil {
+		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
-	url, err := h.Auth.Begin(w, r, r.URL.Query().Get("next"))
+	data := authPage{Base: h.base(w, r, "Вход", ""), Next: next}
+	h.render(w, r, "auth/login.html", data)
+}
+
+// start sends the browser to the identity provider.
+func (h *Handlers) start(w http.ResponseWriter, r *http.Request) {
+	next := safeNext(r.URL.Query().Get("next"))
+	if actor(r) != nil {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	url, err := h.Auth.Begin(w, r, next)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "begin login", "error", err)
 		h.fail(w, r, http.StatusInternalServerError, "Не удалось начать вход через git.cu3rd.ru")
 		return
 	}
 	http.Redirect(w, r, url, http.StatusSeeOther)
+}
+
+// loggedOut is the neutral page after logout: it does not bounce back into
+// the provider, the user has to press the login button consciously.
+func (h *Handlers) loggedOut(w http.ResponseWriter, r *http.Request) {
+	data := authPage{Base: h.base(w, r, "Выход", ""), Next: safeNext(r.URL.Query().Get("next"))}
+	h.render(w, r, "auth/logged-out.html", data)
 }
 
 // callback finishes the round trip: it mirrors the account, applies a pending
@@ -131,7 +161,7 @@ func (h *Handlers) logout(w http.ResponseWriter, r *http.Request) {
 		h.audit(r.Context(), r, audit.ActionLogout, u.Login, "")
 	}
 	h.Auth.ClearSession(w)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, "/auth/logged-out", http.StatusSeeOther)
 }
 
 // acceptInvite remembers the invitation and starts the login.

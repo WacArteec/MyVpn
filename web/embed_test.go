@@ -50,6 +50,7 @@ func TestTemplatesAreParseable(t *testing.T) {
 		"error.html",
 		"user/dashboard.html", "user/devices.html", "user/device.html",
 		"user/traffic.html", "user/account.html",
+		"auth/login.html", "auth/logged-out.html",
 		"admin/dashboard.html", "admin/users.html", "admin/invites.html",
 		"admin/nodes.html", "admin/endpoints.html", "admin/subscriptions.html",
 		"admin/audit.html", "admin/settings.html",

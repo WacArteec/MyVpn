@@ -1,8 +1,7 @@
 {{define "topbar"}}
 <header class="topbar">
-  <a class="brand" href="/">
-    <span class="brand-mark" aria-hidden="true"></span>
-    <span class="brand-name">cu3rd<span class="brand-dim">/vpn</span></span>
+  <a class="brand" href="/" aria-label="Третья партия — на главную">
+    <img class="brand-logo" src="{{asset "logo.svg"}}" alt="Третья партия">
   </a>
   {{if .User}}
   <nav class="nav" aria-label="Основная навигация">

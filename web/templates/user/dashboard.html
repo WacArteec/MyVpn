@@ -7,6 +7,48 @@
   {{if gt .EndpointCount 0}}<a class="btn primary" href="/devices#new-device">Новое устройство</a>{{end}}
 </section>
 
+<section class="card" aria-label="Ваша подписка">
+  <div class="card-head">
+    <h2>Ваша подписка</h2>
+    {{if .Subscriptions}}<a class="btn ghost sm" href="/devices">Все устройства</a>{{end}}
+  </div>
+  {{if .Subscriptions}}
+  <div class="card-body">
+    <div class="grid {{if gt (len .Subscriptions) 1}}cols-2{{end}}">
+      {{range .Subscriptions}}
+      <article class="sub-tile">
+        <div class="row between">
+          <div><strong>{{.View.Sub.Label}}</strong> <span class="dim small">{{.View.Protocol}} · {{.View.EndpointName}}</span></div>
+          {{if .View.Online}}<span class="badge on">онлайн</span>{{else}}<span class="badge off">офлайн</span>{{end}}
+        </div>
+        {{if .View.Client.URI}}
+        <div class="field">
+          <label for="sub-link-{{.View.Sub.ID}}">Ссылка подписки</label>
+          <div class="copy-wrap">
+            <div class="input mono uri-box" id="sub-link-{{.View.Sub.ID}}" role="textbox" aria-readonly="true">{{.View.Client.URI}}</div>
+            <button class="btn sm" type="button" data-copy="#sub-link-{{.View.Sub.ID}}">Скопировать</button>
+          </div>
+        </div>
+        {{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код подписки {{.View.Sub.Label}}">{{end}}
+        {{else}}
+        <p class="dim small">Ссылка появится на странице устройства.</p>
+        {{end}}
+        <div class="btn-row"><a class="btn ghost sm" href="/devices/{{.View.Sub.ID}}">Открыть устройство</a></div>
+      </article>
+      {{end}}
+    </div>
+  </div>
+  {{else}}
+  <div class="card-body">
+    <div class="empty">
+      <p class="empty-title">Подписок пока нет</p>
+      <p class="empty-hint">{{if gt .EndpointCount 0}}Создайте устройство, чтобы получить ссылку и QR-код для подключения.{{else}}Администратор ещё не включил ни одной конфигурации.{{end}}</p>
+      {{if gt .EndpointCount 0}}<div class="btn-row"><a class="btn primary" href="/devices#new-device">Создать устройство</a></div>{{end}}
+    </div>
+  </div>
+  {{end}}
+</section>
+
 <section class="grid cols-4" aria-label="Сводка">
   <div class="stat"><span class="stat-label">Устройства</span><strong class="stat-value">{{.TotalDevices}}</strong><span class="stat-hint">всего</span></div>
   <div class="stat"><span class="stat-label">Онлайн</span><strong class="stat-value">{{.OnlineDevices}}</strong><span class="stat-hint">активны сейчас</span></div>
@@ -17,6 +59,4 @@
 <section class="card"><div class="card-head"><h2>Онлайн-устройства</h2><a class="btn ghost sm" href="/devices">Все устройства</a></div>
 {{if .Online}}<div class="card-body tight"><table class="table"><thead><tr><th>Устройство</th><th>Конфигурация</th><th>Последняя активность</th><th></th></tr></thead><tbody>{{range .Online}}<tr><td data-label="Устройство"><a href="/devices/{{.Sub.ID}}">{{.Sub.Label}}</a></td><td data-label="Конфигурация"><span class="mono small">{{.Protocol}}</span><br><span class="dim small">{{.EndpointName}}</span></td><td data-label="Последняя активность"><span class="badge on">онлайн</span> <span class="faint small">{{ago .Sub.LastSeenUnix}}</span></td><td data-label="Действие" class="actions"><a class="btn ghost sm" href="/devices/{{.Sub.ID}}">Открыть</a></td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><div class="empty"><p class="empty-title">Сейчас нет онлайн-устройств</p><p class="empty-hint">Последняя активность отображается на странице устройства.</p></div></div>{{end}}
 </section>
-
-{{if and (not .Online) (eq .TotalDevices 0)}}<section class="card"><div class="card-body empty"><p class="empty-title">У вас пока нет устройств</p>{{if gt .EndpointCount 0}}<p class="empty-hint"><a href="/devices#new-device">Создайте первое устройство</a>, чтобы подключиться к VPN.</p>{{else}}<p class="empty-hint">Администратор ещё не включил ни одной конфигурации.</p>{{end}}</div></section>{{end}}
 {{end}}
