@@ -140,13 +140,6 @@ func HashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// KeyID is the id a protocol engine counts a credential under. olcrtc exposes
-// per-key traffic as hex(sha256(key))[:16], so the panel maps usage the same way.
-func KeyID(secret string) string {
-	sum := sha256.Sum256([]byte(secret))
-	return hex.EncodeToString(sum[:])[:16]
-}
-
 // Equal compares two secrets without leaking their length through timing.
 func Equal(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1

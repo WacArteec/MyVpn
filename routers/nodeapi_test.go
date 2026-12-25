@@ -41,7 +41,7 @@ type nodeFixture struct {
 
 const (
 	fixtureEndpointConfig = `{"room":"https://centraluniversity.ktalk.ru/test-room","provider":"ktalk","transport":"datachannel","dns":"8.8.8.8:53","socks_host":"127.0.0.1","socks_port":1080}`
-	fixturePlainSecret    = "0123456789abcdef0123456789abcdef"
+	fixturePlainSecret    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	fixtureToken          = "subscription-token"
 	fixtureSampleAt       = int64(1700000000)
 )
@@ -139,7 +139,10 @@ func TestNodeAPI(t *testing.T) {
 	assert.Equal(t, fixturePlainSecret, gotConfig.Endpoints[0].Credentials[0].Secret)
 	assert.Equal(t, "olcrtc", gotConfig.Endpoints[0].Engine)
 	assert.NotEmpty(t, gotConfig.Endpoints[0].ConfigBody)
-	assert.Equal(t, crypto.KeyID(fixturePlainSecret), gotConfig.Endpoints[0].Credentials[0].KeyID)
+	// Идент обязан совпадать с тем, под которым движок считает трафик:
+	// hex(sha256(сырых байт ключа))[:16], а не хеш hex-строки. Значение ниже
+	// посчитано независимо (python hashlib) для fixturePlainSecret.
+	assert.Equal(t, "4884fdaafea47c29", gotConfig.Endpoints[0].Credentials[0].KeyID)
 
 	badResponse := fixture.call(t, http.MethodGet, nodeapi.PathConfig, "invalid-token", nil)
 	assert.Equal(t, http.StatusUnauthorized, badResponse.Code)

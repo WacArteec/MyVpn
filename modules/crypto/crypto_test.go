@@ -143,14 +143,6 @@ func TestTokensAreUnique(t *testing.T) {
 	}
 }
 
-func TestKeyIDIsShortHex(t *testing.T) {
-	id := KeyID("trusted-secret")
-	assert.Len(t, id, 16)
-	assert.Regexp(t, "^[0-9a-f]{16}$", id)
-	assert.Equal(t, id, KeyID("trusted-secret"))
-	assert.NotEqual(t, id, KeyID("trusted-secret "))
-}
-
 func TestEqualComparesInConstantTime(t *testing.T) {
 	assert.True(t, Equal("token", "token"))
 	assert.False(t, Equal("token", "Token"))

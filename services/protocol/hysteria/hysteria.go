@@ -110,6 +110,11 @@ func (Driver) ValidateConfig(raw json.RawMessage) error {
 // NewSecret implements protocol.Driver: a 24-byte password, hex encoded.
 func (Driver) NewSecret() (string, error) { return crypto.NewHex(24) }
 
+// KeyID implements protocol.Driver. hysteria's traffic API reports usage under
+// the account name, which is the subscription token, so the secret needs no
+// identifier of its own; the token is what the agent matches against.
+func (Driver) KeyID(secret string) string { return secret }
+
 // Client implements protocol.Driver.
 func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.Client, error) {
 	c, err := parseConfig(ep.Config)

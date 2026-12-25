@@ -141,7 +141,7 @@ func (h *Handlers) nodeEndpointConfig(ctx context.Context, ep *endpoint.Endpoint
 	if err != nil {
 		return nodeapi.EndpointConfig{}, fmt.Errorf("list subscriptions of endpoint %d: %w", ep.ID, err)
 	}
-	creds, err := h.nodeCredentials(subs)
+	creds, err := h.nodeCredentials(subs, driver)
 	if err != nil {
 		return nodeapi.EndpointConfig{}, err
 	}
@@ -167,7 +167,7 @@ type nodeCredentialSet struct {
 }
 
 // nodeCredentials opens the secrets of the endpoint's subscriptions.
-func (h *Handlers) nodeCredentials(subs []*subscription.Subscription) (nodeCredentialSet, error) {
+func (h *Handlers) nodeCredentials(subs []*subscription.Subscription, driver protocol.Driver) (nodeCredentialSet, error) {
 	set := nodeCredentialSet{
 		Server: make([]protocol.Credential, 0, len(subs)),
 		Wire:   make([]nodeapi.Credential, 0, len(subs)),
@@ -179,7 +179,7 @@ func (h *Handlers) nodeCredentials(subs []*subscription.Subscription) (nodeCrede
 		}
 		set.Server = append(set.Server, protocol.Credential{Token: sub.Token, Secret: secret, Label: sub.Label})
 		set.Wire = append(set.Wire, nodeapi.Credential{
-			Token: sub.Token, KeyID: crypto.KeyID(secret), Secret: secret, Label: sub.Label,
+			Token: sub.Token, KeyID: driver.KeyID(secret), Secret: secret, Label: sub.Label,
 		})
 	}
 	return set, nil

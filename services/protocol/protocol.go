@@ -71,6 +71,11 @@ type Driver interface {
 	ValidateConfig(raw json.RawMessage) error
 	// NewSecret mints a fresh protocol secret for a new subscription.
 	NewSecret() (string, error)
+	// KeyID is how the engine names a credential in its traffic counters. The
+	// panel must use the same identifier, or usage lands on no device at all;
+	// each engine derives it its own way, which is why it belongs here and not
+	// in a shared helper.
+	KeyID(secret string) string
 	// Client renders the importable form of a credential. The whole credential
 	// is passed because some protocols put the public token in the username.
 	Client(ep Endpoint, cred Credential) (Client, error)

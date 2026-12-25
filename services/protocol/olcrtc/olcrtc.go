@@ -9,6 +9,8 @@
 package olcrtc
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -48,6 +50,8 @@ const (
 	defaultKeysName    = "keys.txt"
 	defaultConfigName  = "olcrtc.yaml"
 	defaultStatsListen = "127.0.0.1:0"
+	// keyIDLen is how many hex characters of the key hash the engine reports.
+	keyIDLen = 16
 )
 
 // Config is the admin-editable part of an olcrtc endpoint, stored as JSON.
@@ -128,6 +132,22 @@ func (Driver) ValidateConfig(raw json.RawMessage) error {
 
 // NewSecret implements protocol.Driver: a 32-byte key, hex encoded.
 func (Driver) NewSecret() (string, error) { return crypto.NewHex(32) }
+
+// KeyID implements protocol.Driver. olcrtc names a credential by
+// hex(sha256(the raw 32 bytes of the key))[:16] — it hashes the decoded key,
+// not the hex text — and /stats keys its counters by exactly that. A different
+// derivation silently attributes every byte to nobody.
+func (Driver) KeyID(secret string) string {
+	raw, err := hex.DecodeString(secret)
+	if err != nil {
+		// Secrets are minted as hex, so this is hand-written data or a bug. The
+		// engine would refuse such a key outright, so there is nothing to count
+		// under it either.
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:keyIDLen]
+}
 
 // Client implements protocol.Driver.
 func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.Client, error) {
