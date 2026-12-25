@@ -102,6 +102,33 @@ Egress: узлу нужен UDP на произвольные порты (WebRTC
 relay 49152-65535). Стандартные 80/443/TCP туннель не поднимают — проверено в
 netns с заблокированным UDP. В манифесте это `extraEgress` с пустым `ports`.
 
+### hysteria2: публичный UDP-порт и сертификат
+
+hysteria слушает UDP, поэтому приложение `node` живёт в сетевом стеке ноды
+(`values.hostNetwork: true`): порт из `listen` открывается прямо на публичном
+адресе узла, Service/NodePort не нужны, и `node` остаётся без `port`. Порт
+выбирай выше 1024 — контейнер работает под UID 10001.
+
+Сертификат: ACME требует 80/443 и публичного имени, которых у узла нет, поэтому
+endpoint описывается как самоподписанный: `"insecure": true` и `domain` только
+для SNI. Драйвер в этом режиме не пишет `acme:`, а ссылается на пару
+`cert.pem`/`key.pem` в каталоге endpoint'а — агент узла выпускает её сам при
+первом старте (10 лет, перевыпуск при истечении или порче, права 0600) и больше
+не трогает, чтобы не рвать живые соединения.
+
+`listen` держи wildcard'ом (`":18443"`), а адрес для клиентов задавай в
+`public_host`: движок биндится на все интерфейсы, а клиент получает IP узла.
+`obfs_password` (salamander) — в конфигурации endpoint'а в БД, не в env.
+
+```bash
+vpn admin endpoint --node grm --name "CU hysteria" --protocol hysteria --enable \
+  --config '{"listen":":18443","domain":"hy.cu3rd.ru","public_host":"109.120.137.209",
+             "obfs_password":"<секрет>","up_mbps":100,"down_mbps":500,"insecure":true}'
+```
+
+Подписка отдаётся как `hysteria2://<token>:<secret>@<host>:<port>/?sni=…&insecure=1&obfs=salamander&obfs-password=…#<метка>`
+(`/s/{token}/link`), клиентский YAML — `/s/{token}`.
+
 ## Эксплуатация
 
 ```bash

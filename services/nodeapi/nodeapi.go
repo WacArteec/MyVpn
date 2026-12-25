@@ -28,6 +28,17 @@ const (
 // every occurrence; the engine config is otherwise unmodified.
 const StatsAddrPlaceholder = "__stats_addr__"
 
+// HysteriaCertFile and HysteriaKeyFile are the self-signed TLS pair a node
+// writes into an endpoint's run directory. hysteria refuses to start without
+// either ACME or a certificate, and ACME is impossible on a node without
+// 80/443, so a self-signed endpoint names these files in its engine config
+// (relative to the run directory) and the node generates them if missing.
+// Both sides import this package, so the names cannot drift apart.
+const (
+	HysteriaCertFile = "cert.pem"
+	HysteriaKeyFile  = "key.pem"
+)
+
 // Config is the desired state of a node: everything it must run right now.
 type Config struct {
 	Node      string           `json:"node"`

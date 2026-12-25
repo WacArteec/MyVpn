@@ -35,9 +35,10 @@ const (
 
 // Config is the admin-editable part of a hysteria endpoint, stored as JSON.
 type Config struct {
-	// Listen is the UDP address the engine binds, e.g. ":443".
+	// Listen is the UDP address the engine binds, e.g. ":18443".
 	Listen string `json:"listen"`
-	// Domain is the certificate name; hysteria obtains it over ACME itself.
+	// Domain is the certificate name; hysteria obtains it over ACME itself,
+	// and a self-signed endpoint still puts it into the client's SNI.
 	Domain string `json:"domain"`
 	// ACMEEmail is the ACME account contact.
 	ACMEEmail string `json:"acme_email"`
@@ -49,6 +50,12 @@ type Config struct {
 	DownMbps int `json:"down_mbps"`
 	// MasqueradeURL is what a probe sees when it speaks HTTP to the port.
 	MasqueradeURL string `json:"masquerade_url"`
+	// PublicHost is the address clients dial. A node usually publishes the
+	// listener through its own interface (host network, NodePort) under an IP
+	// the engine cannot know, so the listen address stays a wildcard and the
+	// client's host comes from here. Empty means: take the host from Listen,
+	// then fall back to Domain.
+	PublicHost string `json:"public_host"`
 	// Insecure skips certificate verification on the client. Only for a
 	// self-signed deployment; the panel warns about it in the interface.
 	Insecure bool `json:"insecure"`
@@ -96,6 +103,9 @@ func (Driver) ValidateConfig(raw json.RawMessage) error {
 	} else if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
 		return fmt.Errorf("listen port %q is not a port number", port)
 	}
+	if c.PublicHost != "" && strings.ContainsAny(c.PublicHost, " /:") {
+		return fmt.Errorf("public host %q must be a bare host name or address", c.PublicHost)
+	}
 	if c.ObfsPassword != "" && len(c.ObfsPassword) < 8 {
 		return fmt.Errorf("obfs password must be at least 8 characters")
 	}
@@ -130,7 +140,10 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 	if err != nil {
 		return protocol.Client{}, fmt.Errorf("listen: %w", err)
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
+	switch {
+	case c.PublicHost != "":
+		host = c.PublicHost
+	case host == "", host == "0.0.0.0", host == "::":
 		host = c.Domain
 	}
 	sni := c.SNI
@@ -138,7 +151,9 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 		sni = c.Domain
 	}
 	q := url.Values{}
-	q.Set("sni", sni)
+	if sni != "" {
+		q.Set("sni", sni)
+	}
 	if c.ObfsPassword != "" {
 		q.Set("obfs", "salamander")
 		q.Set("obfs-password", c.ObfsPassword)
@@ -150,10 +165,18 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 	if label == "" {
 		label = ep.Name
 	}
-	uri := fmt.Sprintf("hysteria2://%s:%s@%s/?%s#%s",
-		url.User(cred.Token).String(), url.QueryEscape(cred.Secret),
-		net.JoinHostPort(host, port), q.Encode(), url.PathEscape(label))
-	return protocol.Client{URI: uri, ConfigName: defaultConfig, ConfigBody: string(clientYAML(c, cred, host, port, sni))}, nil
+	// The panel authenticates every subscription with its own username (the
+	// subscription token) and password, so the URI must carry both halves:
+	// a bare password makes the engine reject the login with a 404.
+	uri := url.URL{
+		Scheme:   "hysteria2",
+		User:     url.UserPassword(cred.Token, cred.Secret),
+		Host:     net.JoinHostPort(host, port),
+		Path:     "/",
+		RawQuery: q.Encode(),
+		Fragment: label,
+	}
+	return protocol.Client{URI: uri.String(), ConfigName: defaultConfig, ConfigBody: string(clientYAML(c, cred, host, port, sni))}, nil
 }
 
 // Server implements protocol.Driver.
@@ -179,20 +202,32 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 	if err != nil {
 		return protocol.ServerSpec{}, err
 	}
-	body, err := yaml.Marshal(serverConfig{
+	server := serverConfig{
 		Listen: c.Listen,
-		ACME:   acmeConfig{Domains: []string{c.Domain}, Email: c.ACMEEmail},
 		Auth:   authConfig{Type: "userpass", Userpass: users},
-		Obfs:   obfsConfig{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}},
 		Bandwidth: bandwidthConfig{
 			Up:   fmt.Sprintf("%d mbps", c.UpMbps),
 			Down: fmt.Sprintf("%d mbps", c.DownMbps),
 		},
-		Masquerade: masqueradeConfig{Type: "proxy", Proxy: proxyConfig{URL: c.MasqueradeURL, RewriteHost: true}},
 		TrafficStats: trafficStatsConfig{
 			Listen: statsAddr, Secret: statsToken,
 		},
-	})
+	}
+	// Сертификат: ACME требует 80/443 и публичного имени, которых у узла с
+	// самоподписанным путём нет. Тогда движок читает пару файлов, которую
+	// агент узла кладёт рядом с конфигурацией (см. nodeapi.HysteriaCertFile).
+	if c.Insecure {
+		server.TLS = &tlsFilesConfig{Cert: nodeapi.HysteriaCertFile, Key: nodeapi.HysteriaKeyFile}
+	} else {
+		server.ACME = &acmeConfig{Domains: []string{c.Domain}, Email: c.ACMEEmail}
+	}
+	if c.ObfsPassword != "" {
+		server.Obfs = &obfsConfig{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}}
+	}
+	if c.MasqueradeURL != "" {
+		server.Masquerade = &masqueradeConfig{Type: "proxy", Proxy: proxyConfig{URL: c.MasqueradeURL, RewriteHost: true}}
+	}
+	body, err := yaml.Marshal(server)
 	if err != nil {
 		return protocol.ServerSpec{}, err
 	}
@@ -220,11 +255,17 @@ func parseConfig(raw json.RawMessage) (*Config, error) {
 }
 
 func clientYAML(c *Config, cred protocol.Credential, host, port, sni string) []byte {
+	var obfs *obfsClient
+	if c.ObfsPassword != "" {
+		obfs = &obfsClient{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}}
+	}
 	body, err := yaml.Marshal(clientConfig{
-		Server:    net.JoinHostPort(host, port),
-		Auth:      cred.Secret,
+		Server: net.JoinHostPort(host, port),
+		// hysteria's userpass authentication wants "user:password", the same
+		// pair the engine was given on the server side.
+		Auth:      cred.Token + ":" + cred.Secret,
 		TLS:       tlsConfig{SNI: sni, Insecure: c.Insecure},
-		Obfs:      obfsClient{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}},
+		Obfs:      obfs,
 		Socks5:    socks5Config{Listen: "127.0.0.1:1080"},
 		HTTP:      httpConfig{Listen: "127.0.0.1:8080"},
 		FastOpen:  true,
@@ -277,6 +318,14 @@ type masqueradeConfig struct {
 	Proxy proxyConfig `yaml:"proxy"`
 }
 
+// tlsFilesConfig points the engine at a certificate pair on disk. The node
+// agent writes the self-signed pair into the endpoint's run directory, so the
+// paths are relative to the engine's working directory.
+type tlsFilesConfig struct {
+	Cert string `yaml:"cert"`
+	Key  string `yaml:"key"`
+}
+
 type trafficStatsConfig struct {
 	Listen string `yaml:"listen"`
 	Secret string `yaml:"secret"`
@@ -284,11 +333,12 @@ type trafficStatsConfig struct {
 
 type serverConfig struct {
 	Listen       string             `yaml:"listen"`
-	ACME         acmeConfig         `yaml:"acme"`
+	ACME         *acmeConfig        `yaml:"acme,omitempty"`
+	TLS          *tlsFilesConfig    `yaml:"tls,omitempty"`
 	Auth         authConfig         `yaml:"auth"`
-	Obfs         obfsConfig         `yaml:"obfs"`
+	Obfs         *obfsConfig        `yaml:"obfs,omitempty"`
 	Bandwidth    bandwidthConfig    `yaml:"bandwidth"`
-	Masquerade   masqueradeConfig   `yaml:"masquerade"`
+	Masquerade   *masqueradeConfig  `yaml:"masquerade,omitempty"`
 	TrafficStats trafficStatsConfig `yaml:"trafficStats"`
 }
 
@@ -316,7 +366,7 @@ type clientConfig struct {
 	Server    string          `yaml:"server"`
 	Auth      string          `yaml:"auth"`
 	TLS       tlsConfig       `yaml:"tls"`
-	Obfs      obfsClient      `yaml:"obfs"`
+	Obfs      *obfsClient     `yaml:"obfs,omitempty"`
 	Socks5    socks5Config    `yaml:"socks5"`
 	HTTP      httpConfig      `yaml:"http"`
 	FastOpen  bool            `yaml:"fastOpen"`

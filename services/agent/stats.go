@@ -146,7 +146,11 @@ func (c *statsCollector) fetch(ctx context.Context, url, token string) ([]byte, 
 		return nil, fmt.Errorf("создать запрос: %w", err)
 	}
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		// Движки проверяют заголовок по-своему: hysteria сравнивает значение
+		// целиком ("Bearer x" для неё неверный секрет и даёт 401), olcrtc
+		// токена не требует вовсе. Поэтому токен — это готовое значение
+		// заголовка, а не bearer-креденшл.
+		req.Header.Set("Authorization", token)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {

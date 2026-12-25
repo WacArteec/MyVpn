@@ -51,8 +51,9 @@ type ServerSpec struct {
 	KeysFile []string
 	// StatsAddr is the loopback address the engine exposes traffic counters on.
 	StatsAddr string
-	// StatsToken is the bearer token the engine wants on its stats endpoint,
-	// for engines that protect it. Empty when the endpoint is unauthenticated.
+	// StatsToken is what the agent puts into the request's Authorization header
+	// verbatim; engines differ (hysteria compares the value, olcrtc has no
+	// counters authentication at all). Empty when the endpoint wants no header.
 	StatsToken string
 }
 

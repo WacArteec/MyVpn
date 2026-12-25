@@ -231,6 +231,12 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 			s.setError(endpoint, fmt.Errorf("записать конфигурацию: %w", err))
 			return
 		}
+		// Сертификат нужен до старта движка: конфигурация самоподписанного
+		// hysteria ссылается на файлы, которых у нового endpoint'а ещё нет.
+		if err := ensureEndpointTLS(endpoint.dir, config.ConfigBody); err != nil {
+			s.setError(endpoint, fmt.Errorf("подготовить сертификат: %w", err))
+			return
+		}
 		s.mu.Lock()
 		endpoint.configHash = configHash
 		endpoint.initialized = true
