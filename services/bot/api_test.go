@@ -32,8 +32,10 @@ func TestRetryOnTooManyRequests(t *testing.T) {
 		{"waits retry_after", []reply{limited(3)}, []time.Duration{3 * time.Second}, 2, 0},
 		{"missing retry_after", []reply{limited(0)}, []time.Duration{time.Second}, 2, 0},
 		{
-			"gives up", []reply{limited(1), limited(1), limited(1), limited(1)},
-			[]time.Duration{time.Second, time.Second, time.Second}, MAX_ATTEMPTS, 429,
+			"gives up",
+			[]reply{limited(1), limited(1), limited(1), limited(1)},
+			[]time.Duration{time.Second, time.Second, time.Second},
+			MAX_ATTEMPTS, 429,
 		},
 		{"refuses to wait too long", []reply{limited(3600)}, nil, 1, 429},
 		{"does not retry other errors", []reply{refuse(400, "Bad Request", 0)}, nil, 1, 400},

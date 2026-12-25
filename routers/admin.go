@@ -657,8 +657,10 @@ func (h *Handlers) adminCreateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	h.audit(r.Context(), r, audit.ActionNodeCreate, fmt.Sprintf("node:%d", n.ID), "name="+name)
 	base := h.adminBase(w, r, "Узлы")
-	data := adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: items, NodeToken: token, NodeID: n.ID,
-		NodeCommand: "VPN_PANEL_URL=" + base.AppURL + " VPN_NODE_TOKEN=" + token + " vpn node"}
+	data := adminNodesData{
+		Base: h.adminBase(w, r, "Узлы"), Nodes: items, NodeToken: token, NodeID: n.ID,
+		NodeCommand: "VPN_PANEL_URL=" + base.AppURL + " VPN_NODE_TOKEN=" + token + " vpn node",
+	}
 	h.render(w, r, "admin/nodes.html", data)
 }
 
