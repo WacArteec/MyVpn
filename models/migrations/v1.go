@@ -40,15 +40,15 @@ func (mInvite) TableName() string { return "invites" }
 
 // mNode is a data-plane host: it runs the protocol engines and reports usage.
 type mNode struct {
-	ID            int64  `xorm:"pk autoincr"`
-	Name          string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
-	TokenHash     string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
-	Version       string `xorm:"VARCHAR(32)"`
-	Status        string `xorm:"VARCHAR(16) NOT NULL DEFAULT 'offline'"`
-	LastError     string `xorm:"TEXT"`
-	LastSeenUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
-	CreatedUnix   int64  `xorm:"NOT NULL DEFAULT 0"`
-	UpdatedUnix   int64  `xorm:"NOT NULL DEFAULT 0"`
+	ID           int64  `xorm:"pk autoincr"`
+	Name         string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
+	TokenHash    string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
+	Version      string `xorm:"VARCHAR(32)"`
+	Status       string `xorm:"VARCHAR(16) NOT NULL DEFAULT 'offline'"`
+	LastError    string `xorm:"TEXT"`
+	LastSeenUnix int64  `xorm:"NOT NULL DEFAULT 0"`
+	CreatedUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
+	UpdatedUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
 }
 
 func (mNode) TableName() string { return "nodes" }
@@ -73,19 +73,19 @@ func (mEndpoint) TableName() string { return "endpoints" }
 // mSubscription is one device credential: the secret the client imports and
 // the panel tracks. SecretEnc is the protocol secret sealed with the panel key.
 type mSubscription struct {
-	ID          int64  `xorm:"pk autoincr"`
-	UserID      int64  `xorm:"INDEX NOT NULL"`
-	EndpointID  int64  `xorm:"INDEX NOT NULL"`
-	Label       string `xorm:"VARCHAR(64) NOT NULL"`
-	SecretEnc   string `xorm:"TEXT"`
-	KeyID       string `xorm:"VARCHAR(32) INDEX"`
-	Token       string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
-	Enabled     bool   `xorm:"NOT NULL DEFAULT true"`
-	CreatedUnix int64  `xorm:"NOT NULL DEFAULT 0"`
-	RevokedUnix int64  `xorm:"NOT NULL DEFAULT 0"`
-	LastSeenUnix int64 `xorm:"NOT NULL DEFAULT 0"`
-	BytesUp     int64  `xorm:"NOT NULL DEFAULT 0"`
-	BytesDown   int64  `xorm:"NOT NULL DEFAULT 0"`
+	ID           int64  `xorm:"pk autoincr"`
+	UserID       int64  `xorm:"INDEX NOT NULL"`
+	EndpointID   int64  `xorm:"INDEX NOT NULL"`
+	Label        string `xorm:"VARCHAR(64) NOT NULL"`
+	SecretEnc    string `xorm:"TEXT"`
+	KeyID        string `xorm:"VARCHAR(32) INDEX"`
+	Token        string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
+	Enabled      bool   `xorm:"NOT NULL DEFAULT true"`
+	CreatedUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
+	RevokedUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
+	LastSeenUnix int64  `xorm:"NOT NULL DEFAULT 0"`
+	BytesUp      int64  `xorm:"NOT NULL DEFAULT 0"`
+	BytesDown    int64  `xorm:"NOT NULL DEFAULT 0"`
 }
 
 func (mSubscription) TableName() string { return "subscriptions" }

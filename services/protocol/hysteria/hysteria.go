@@ -211,16 +211,16 @@ func parseConfig(raw json.RawMessage) (*Config, error) {
 
 func clientYAML(c *Config, cred protocol.Credential, host, port, sni string) []byte {
 	body, err := yaml.Marshal(clientConfig{
-		Server:     net.JoinHostPort(host, port),
-		Auth:       cred.Secret,
-		TLS:        tlsConfig{SNI: sni, Insecure: c.Insecure},
-		Obfs:       obfsClient{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}},
-		Socks5:     socks5Config{Listen: "127.0.0.1:1080"},
-		HTTP:       httpConfig{Listen: "127.0.0.1:8080"},
-		FastOpen:   true,
-		LazyStart:  true,
-		Bandwidth:  bandwidthConfig{Up: fmt.Sprintf("%d mbps", c.UpMbps), Down: fmt.Sprintf("%d mbps", c.DownMbps)},
-		QUIC:       quicConfig{InitStreamReceiveWindow: 8388608, MaxStreamReceiveWindow: 8388608, InitConnReceiveWindow: 20971520, MaxConnReceiveWindow: 20971520},
+		Server:    net.JoinHostPort(host, port),
+		Auth:      cred.Secret,
+		TLS:       tlsConfig{SNI: sni, Insecure: c.Insecure},
+		Obfs:      obfsClient{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}},
+		Socks5:    socks5Config{Listen: "127.0.0.1:1080"},
+		HTTP:      httpConfig{Listen: "127.0.0.1:8080"},
+		FastOpen:  true,
+		LazyStart: true,
+		Bandwidth: bandwidthConfig{Up: fmt.Sprintf("%d mbps", c.UpMbps), Down: fmt.Sprintf("%d mbps", c.DownMbps)},
+		QUIC:      quicConfig{InitStreamReceiveWindow: 8388608, MaxStreamReceiveWindow: 8388608, InitConnReceiveWindow: 20971520, MaxConnReceiveWindow: 20971520},
 	})
 	if err != nil {
 		return nil
@@ -296,10 +296,10 @@ type httpConfig struct {
 }
 
 type quicConfig struct {
-	InitStreamReceiveWindow     int `yaml:"initStreamReceiveWindow"`
-	MaxStreamReceiveWindow      int `yaml:"maxStreamReceiveWindow"`
-	InitConnReceiveWindow       int `yaml:"initConnReceiveWindow"`
-	MaxConnReceiveWindow        int `yaml:"maxConnReceiveWindow"`
+	InitStreamReceiveWindow int `yaml:"initStreamReceiveWindow"`
+	MaxStreamReceiveWindow  int `yaml:"maxStreamReceiveWindow"`
+	InitConnReceiveWindow   int `yaml:"initConnReceiveWindow"`
+	MaxConnReceiveWindow    int `yaml:"maxConnReceiveWindow"`
 }
 
 type clientConfig struct {
