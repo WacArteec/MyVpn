@@ -1,0 +1,68 @@
+name: Test, publish and deploy
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: homelab-docker
+    container: ghcr.io/catthehacker/ubuntu:act-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Vet and unit tests
+        run: go vet ./... && go test ./...
+      - name: Formatting
+        run: make fmt-check
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: homelab-docker
+    # Подтверждает происхождение доставки: PR с новым тегом сливает self-service-service.
+    enable-openid-connect: true
+    container: ghcr.io/catthehacker/ubuntu:act-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish images
+        env:
+          REGISTRY_USER: ${{ vars.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Два таргета одного Dockerfile: панель и агент узла.
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$REGISTRY_TOKEN" | docker login git.cu3rd.ru --username "$REGISTRY_USER" --password-stdin
+          docker build --target web --build-arg VERSION="$IMAGE_TAG" \
+            -t "git.cu3rd.ru/cu3rd/vpn-web:$IMAGE_TAG" .
+          docker build --target node --build-arg VERSION="$IMAGE_TAG" \
+            -t "git.cu3rd.ru/cu3rd/vpn-node:$IMAGE_TAG" .
+          docker push "git.cu3rd.ru/cu3rd/vpn-web:$IMAGE_TAG"
+          docker push "git.cu3rd.ru/cu3rd/vpn-node:$IMAGE_TAG"
+      - name: Propose panel deployment
+        uses: https://git.cu3rd.ru/cu3rd/self-service/actions/deploy@master
+        with:
+          project: vpn
+          environment: prod
+          app: web
+          tag: ${{ github.sha }}
+          secrets-json: ${{ toJSON(secrets) }}
+          variables-json: ${{ toJSON(vars) }}
+      - name: Propose node deployment
+        uses: https://git.cu3rd.ru/cu3rd/self-service/actions/deploy@master
+        with:
+          project: vpn
+          environment: prod
+          app: node
+          tag: ${{ github.sha }}
+          secrets-json: ${{ toJSON(secrets) }}
+          variables-json: ${{ toJSON(vars) }}

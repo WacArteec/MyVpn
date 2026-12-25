@@ -1,0 +1,28 @@
+{{define "topbar"}}
+<header class="topbar">
+  <a class="brand" href="/">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-name">cu3rd<span class="brand-dim">/vpn</span></span>
+  </a>
+  {{if .User}}
+  <nav class="nav" aria-label="Основная навигация">
+    <a href="/" class="{{if eq .Nav "dashboard"}}active{{end}}">Обзор</a>
+    <a href="/devices" class="{{if eq .Nav "devices"}}active{{end}}">Устройства</a>
+    <a href="/traffic" class="{{if eq .Nav "traffic"}}active{{end}}">Трафик</a>
+    {{if isAdmin .User}}
+    <a href="/admin" class="{{if eq .Nav "admin"}}active{{end}}">Админка</a>
+    {{end}}
+  </nav>
+  <div class="user-chip">
+    <a class="user-name" href="/account" title="{{.User.Email}}">
+      {{if .User.AvatarURL}}<img class="avatar" src="{{.User.AvatarURL}}" alt="">{{else}}<span class="avatar">{{initial .User.Login}}</span>{{end}}
+      <span class="user-login">{{.User.Login}}</span>
+    </a>
+    <form method="post" action="/auth/logout">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="btn ghost sm" type="submit">Выйти</button>
+    </form>
+  </div>
+  {{end}}
+</header>
+{{end}}

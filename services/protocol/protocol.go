@@ -1,0 +1,122 @@
+// Package protocol is the contract between the control plane and the engines
+// that carry traffic. A protocol driver knows three things: how to check its
+// admin configuration, how to mint a credential, and how to render both sides
+// of the tunnel — the client import and the server config the node runs.
+//
+// Adding a protocol means adding a package here and registering it; nothing
+// else in the panel knows the protocol's name.
+package protocol
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"sync"
+)
+
+// Endpoint is one configured protocol instance, as stored in the database.
+type Endpoint struct {
+	ID       int64
+	Name     string
+	Protocol string
+	Config   json.RawMessage
+}
+
+// Credential is one subscription as the server side needs it: the protocol
+// secret in the clear (in memory only) and the label it belongs to.
+type Credential struct {
+	Token  string
+	Secret string
+	Label  string
+}
+
+// Client is what a user imports: a URI for the mobile apps and a config file
+// for the command-line engine. Either may be empty.
+type Client struct {
+	URI        string
+	ConfigName string
+	ConfigBody string
+}
+
+// ServerSpec is what the node agent must run for one endpoint.
+type ServerSpec struct {
+	// Engine names the binary the agent supervises.
+	Engine string
+	// ConfigName is the file name inside the endpoint's run directory.
+	ConfigName string
+	// ConfigBody is the rendered engine configuration.
+	ConfigBody string
+	// KeysFile is the credential list for engines that reload keys on SIGHUP;
+	// empty for engines that take credentials in their config.
+	KeysFile []string
+	// StatsAddr is the loopback address the engine exposes traffic counters on.
+	StatsAddr string
+	// StatsToken is the bearer token the engine wants on its stats endpoint,
+	// for engines that protect it. Empty when the endpoint is unauthenticated.
+	StatsToken string
+}
+
+// ServerOptions is what the node decides, not the panel: the loopback address
+// the engine may expose its counters on. The agent allocates a free port per
+// endpoint so two endpoints on one node never collide.
+type ServerOptions struct {
+	StatsAddr string
+}
+
+// Driver is one protocol implementation.
+type Driver interface {
+	// Kind is the protocol name stored in endpoints.protocol.
+	Kind() string
+	// ValidateConfig rejects a configuration an admin should not be able to save.
+	ValidateConfig(raw json.RawMessage) error
+	// NewSecret mints a fresh protocol secret for a new subscription.
+	NewSecret() (string, error)
+	// Client renders the importable form of a credential. The whole credential
+	// is passed because some protocols put the public token in the username.
+	Client(ep Endpoint, cred Credential) (Client, error)
+	// Server renders the engine configuration for the endpoint's live credentials.
+	Server(ep Endpoint, creds []Credential, opts ServerOptions) (ServerSpec, error)
+}
+
+var (
+	mu      sync.RWMutex
+	drivers = make(map[string]Driver, 4)
+)
+
+// Register installs a driver. It panics on a duplicate, which can only be a
+// programming error at init time.
+func Register(d Driver) {
+	mu.Lock()
+	defer mu.Unlock()
+	kind := d.Kind()
+	if kind == "" {
+		panic("protocol: driver with an empty kind")
+	}
+	if _, dup := drivers[kind]; dup {
+		panic("protocol: driver " + kind + " registered twice")
+	}
+	drivers[kind] = d
+}
+
+// Get returns the driver for a protocol name.
+func Get(kind string) (Driver, error) {
+	mu.RLock()
+	defer mu.RUnlock()
+	d, ok := drivers[kind]
+	if !ok {
+		return nil, fmt.Errorf("unknown protocol %q", kind)
+	}
+	return d, nil
+}
+
+// Kinds lists the registered protocols, sorted.
+func Kinds() []string {
+	mu.RLock()
+	defer mu.RUnlock()
+	out := make([]string, 0, len(drivers))
+	for kind := range drivers {
+		out = append(out, kind)
+	}
+	sort.Strings(out)
+	return out
+}

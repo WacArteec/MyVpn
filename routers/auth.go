@@ -1,0 +1,166 @@
+package routers
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"git.cu3rd.ru/cu3rd/vpn/models/audit"
+	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	"git.cu3rd.ru/cu3rd/vpn/models/invite"
+	"git.cu3rd.ru/cu3rd/vpn/models/user"
+	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
+
+	"github.com/go-chi/chi/v5"
+)
+
+// inviteCookie carries an invitation across the identity provider round trip.
+const inviteCookie = "vpn_invite"
+
+func init() { RegisterMount(mountAuth) }
+
+func mountAuth(h *Handlers, r chi.Router) {
+	r.Get("/auth/login", h.login)
+	r.Get("/auth/callback", h.callback)
+	r.Post("/auth/logout", h.logout)
+	r.Get("/invite/{token}", h.acceptInvite)
+}
+
+// login sends the browser to the identity provider.
+func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
+	if u := actor(r); u != nil {
+		http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
+		return
+	}
+	url, err := h.Auth.Begin(w, r, r.URL.Query().Get("next"))
+	if err != nil {
+		slog.ErrorContext(r.Context(), "begin login", "error", err)
+		h.fail(w, r, http.StatusInternalServerError, "Не удалось начать вход через git.cu3rd.ru")
+		return
+	}
+	http.Redirect(w, r, url, http.StatusSeeOther)
+}
+
+// callback finishes the round trip: it mirrors the account, applies a pending
+// invitation and opens the session.
+func (h *Handlers) callback(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if message := r.URL.Query().Get("error"); message != "" {
+		h.fail(w, r, http.StatusUnauthorized, "Провайдер отказал во входе: "+message)
+		return
+	}
+	claims, next, err := h.Auth.Finish(ctx, r, r.URL.Query().Get("code"), r.URL.Query().Get("state"))
+	if err != nil {
+		slog.WarnContext(ctx, "finish login", "error", err)
+		h.fail(w, r, http.StatusUnauthorized, "Вход не подтверждён, попробуйте ещё раз")
+		return
+	}
+	h.Auth.ClearFlow(w)
+
+	u, err := user.Upsert(ctx, 0, claims.Login, claims.Email, claims.Name, claims.Picture)
+	if err != nil {
+		slog.ErrorContext(ctx, "mirror account", "login", claims.Login, "error", err)
+		h.fail(w, r, http.StatusInternalServerError, "Не удалось сохранить аккаунт")
+		return
+	}
+	if !u.IsActive() {
+		h.fail(w, r, http.StatusForbidden, "Аккаунт заблокирован администратором")
+		return
+	}
+	h.applyInvite(w, r, u)
+
+	if err := h.Auth.SetSession(w, u); err != nil {
+		slog.ErrorContext(ctx, "set session", "error", err)
+		h.fail(w, r, http.StatusInternalServerError, "Не удалось открыть сессию")
+		return
+	}
+	h.audit(ctx, r, audit.ActionLogin, u.Login, "")
+	http.Redirect(w, r, safeNext(next), http.StatusSeeOther)
+}
+
+// applyInvite burns a pending invitation and grants the role it carries. The
+// invitation is bound to the account it was issued for: an invite addressed to
+// an email only works for that email.
+func (h *Handlers) applyInvite(w http.ResponseWriter, r *http.Request, u *user.User) {
+	cookie, err := r.Cookie(inviteCookie)
+	if err != nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: inviteCookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: setting.IsProduction(),
+	})
+	payload, err := h.Auth.Signer().Verify(cookie.Value)
+	if err != nil {
+		return
+	}
+	token, ok := strings.CutPrefix(payload, "invite|")
+	if !ok {
+		return
+	}
+	inv, err := invite.GetLive(r.Context(), crypto.HashToken(token))
+	if err != nil {
+		return
+	}
+	if inv.Email != "" && !strings.EqualFold(inv.Email, u.Email) {
+		slog.WarnContext(r.Context(), "invite email mismatch", "login", u.Login, "invite", inv.ID)
+		return
+	}
+	role := user.Role(inv.Role)
+	if !user.ValidRole(role) || role == user.RoleSuperadmin {
+		return
+	}
+	if err := user.SetRole(r.Context(), u.ID, role); err != nil {
+		slog.ErrorContext(r.Context(), "apply invite role", "error", err)
+		return
+	}
+	if err := invite.Burn(r.Context(), inv.ID); err != nil {
+		slog.ErrorContext(r.Context(), "burn invite", "error", err)
+	}
+	h.audit(r.Context(), r, audit.ActionInviteUse, u.Login, "invite "+inv.TokenHash[:8]+" applied")
+}
+
+// logout closes the session.
+func (h *Handlers) logout(w http.ResponseWriter, r *http.Request) {
+	if u := actor(r); u != nil {
+		if !h.checkCSRF(w, r) {
+			return
+		}
+		h.audit(r.Context(), r, audit.ActionLogout, u.Login, "")
+	}
+	h.Auth.ClearSession(w)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// acceptInvite remembers the invitation and starts the login.
+func (h *Handlers) acceptInvite(w http.ResponseWriter, r *http.Request) {
+	token := chi.URLParam(r, "token")
+	if token == "" {
+		h.fail(w, r, http.StatusBadRequest, "Приглашение пустое")
+		return
+	}
+	if _, err := invite.GetLive(r.Context(), crypto.HashToken(token)); err != nil {
+		if errors.Is(err, db.ErrNotExist) {
+			h.fail(w, r, http.StatusNotFound, "Приглашение недействительно или уже использовано")
+			return
+		}
+		h.fail(w, r, http.StatusInternalServerError, "Не удалось проверить приглашение")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: inviteCookie, Value: h.Auth.Signer().Sign("invite|" + token), Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: setting.IsProduction(),
+		MaxAge: 3600,
+	})
+	http.Redirect(w, r, "/auth/login?next=/", http.StatusSeeOther)
+}
+
+// safeNext keeps the post-login redirect local.
+func safeNext(next string) string {
+	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
+		return "/"
+	}
+	return next
+}

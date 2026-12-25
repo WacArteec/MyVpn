@@ -1,0 +1,8 @@
+/vpn
+/data/
+/tmp/
+coverage.out
+*.db
+*.db-shm
+*.db-wal
+.env

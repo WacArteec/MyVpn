@@ -1,0 +1,88 @@
+// Package nodeapi is the wire contract between the panel and the node agent.
+// Both sides import it, so the JSON field names cannot drift apart.
+//
+// The agent authenticates with a bearer token the panel issued once and stored
+// hashed. It pulls its desired state, reports what it actually runs, and pushes
+// traffic deltas. The panel never pushes: an agent that is offline simply keeps
+// running its last configuration.
+package nodeapi
+
+// Paths the agent calls on the panel.
+const (
+	PathConfig    = "/api/node/config"
+	PathHeartbeat = "/api/node/heartbeat"
+	PathUsage     = "/api/node/usage"
+)
+
+// Engine states an agent reports.
+const (
+	StateRunning = "running"
+	StateStopped = "stopped"
+	StateError   = "error"
+)
+
+// Config is the desired state of a node: everything it must run right now.
+type Config struct {
+	Node      string           `json:"node"`
+	Endpoints []EndpointConfig `json:"endpoints"`
+}
+
+// EndpointConfig is one engine instance the agent must supervise.
+type EndpointConfig struct {
+	ID          int64        `json:"id"`
+	Name        string       `json:"name"`
+	Protocol    string       `json:"protocol"`
+	Engine      string       `json:"engine"`
+	ConfigName  string       `json:"config_name"`
+	ConfigBody  string       `json:"config_body"`
+	KeysFile    []string     `json:"keys_file,omitempty"`
+	StatsAddr   string       `json:"stats_addr"`
+	StatsToken  string       `json:"stats_token,omitempty"`
+	Credentials []Credential `json:"credentials"`
+}
+
+// Credential is one subscription the engine must accept. The secret is in the
+// clear here and only here: the agent writes it into the engine configuration
+// and never stores it anywhere else.
+type Credential struct {
+	Token string `json:"token"`
+	// KeyID is the id the engine counts this credential under, so the agent can
+	// map the engine's counters back to a subscription.
+	KeyID  string `json:"key_id"`
+	Secret string `json:"secret"`
+	Label  string `json:"label"`
+}
+
+// Heartbeat is what the agent reports about itself.
+type Heartbeat struct {
+	Version   string          `json:"version"`
+	Endpoints []EndpointState `json:"endpoints"`
+}
+
+// EndpointState is the observed state of one engine instance.
+type EndpointState struct {
+	ID     int64  `json:"id"`
+	Engine string `json:"engine"`
+	State  string `json:"state"`
+	Error  string `json:"error,omitempty"`
+	// Link is true when the engine reports it is joined to its carrier (the
+	// conference room, the QUIC listener). A running process that never joined
+	// is the failure mode worth surfacing.
+	Link bool `json:"link"`
+}
+
+// Usage is a batch of traffic deltas.
+type Usage struct {
+	Samples []Sample `json:"samples"`
+}
+
+// Sample is one credential's traffic since the previous report.
+type Sample struct {
+	EndpointID int64  `json:"endpoint_id"`
+	Token      string `json:"token"`
+	Up         int64  `json:"up"`
+	Down       int64  `json:"down"`
+	At         int64  `json:"at"`
+	// Remote is the peer address the engine saw, when it knows one.
+	Remote string `json:"remote,omitempty"`
+}

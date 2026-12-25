@@ -1,0 +1,13 @@
+{{define "footer"}}
+<footer class="footer">
+  <span>cu3rd vpn{{if .Version}} · {{.Version}}{{end}}</span>
+  <span class="footer-dim">трафик считается по каждому устройству отдельно</span>
+</footer>
+{{end}}
+
+{{define "empty"}}
+<div class="empty">
+  <p class="empty-title">{{.Title}}</p>
+  {{if .Hint}}<p class="empty-hint">{{.Hint}}</p>{{end}}
+</div>
+{{end}}

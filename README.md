@@ -1,0 +1,142 @@
+# cu3rd vpn
+
+Панель подписок и агент узла для VPN, который ходит через видеоконференции.
+Транспорт — `olcrtc` поверх конференции Kontur Talk (`centraluniversity.ktalk.ru`),
+следующим драйвером идёт `hysteria2`. Панель ничего не знает про конкретный
+протокол: она хранит конфигурацию endpoint'а и отдаёт её драйверу.
+
+```
+                    ┌──────────────────────────────┐
+   браузер ────────▶│  панель (web)                │
+   Telegram ───────▶│  SSO git.cu3rd.ru, htmx      │
+                    │  подписки, трафик, админка   │
+                    └───────────┬──────────────────┘
+                                │ GET /api/node/config   (bearer, токен узла)
+                                │ POST /api/node/usage
+                    ┌───────────▼──────────────────┐
+                    │  агент узла (node)           │
+                    │  супервизор движков          │
+                    └───────────┬──────────────────┘
+                                │ exec + SIGHUP
+                    ┌───────────▼──────────────────┐
+                    │  olcrtc (srv)  /  hysteria   │
+                    └───────────┬──────────────────┘
+                                │ WebRTC datachannel / QUIC
+                    ┌───────────▼──────────────────┐
+                    │  конференция ktalk  /  UDP   │
+                    └──────────────────────────────┘
+```
+
+## Что внутри
+
+| Пакет | Ответственность |
+|---|---|
+| `models/*` | хранение: пользователи, приглашения, узлы, endpoint'ы, подписки, трафик, аудит |
+| `models/migrations` | версионированная схема (xorm, sqlite и postgres) |
+| `modules/crypto` | AES-GCM для секретов в БД, HMAC для cookie и CSRF, токены |
+| `modules/setting` | только инфраструктура из env: БД, OIDC, ключи шифрования |
+| `services/auth` | OIDC-логин через git.cu3rd.ru, сессия, CSRF |
+| `services/protocol` | контракт драйверов + реестр |
+| `services/protocol/olcrtc` | ktalk/jitsi/telemost и т.д., транспорт datachannel |
+| `services/protocol/hysteria` | hysteria2: QUIC, ACME, obfs, per-user трафик |
+| `services/subscription` | выпуск и отзыв устройств, рендер клиентского конфига |
+| `services/nodeapi` | контракт панель ↔ агент (общий пакет, поля не расходятся) |
+| `services/agent` | супервизор движков, сбор трафика, отчёт на панель |
+| `services/bot` | телеграм-бот: те же подписки с телефона |
+| `routers/*` | HTTP: страницы, формы, node API |
+| `web/*` | embedded-шаблоны и статика (htmx, без сборки фронтенда) |
+
+## Модель данных
+
+- **users** — зеркало аккаунта из IdP. Роль (`user`/`admin`/`superadmin`) живёт
+  только здесь: IdP не управляет правами.
+- **invites** — одноразовая ссылка; роль выдаётся при первом входе, токен в БД
+  хранится хешем.
+- **nodes** — узел данных; токен показывается один раз, в БД — sha256.
+- **endpoints** — одна конфигурация протокола на узле. Всё, что специфично для
+  протокола (ссылка на конференцию, домен, obfs-пароль), лежит в `config` JSON.
+  Включение и выключение — в рантайме, без редеплоя.
+- **subscriptions** — устройство: секрет протокола запечатан AES-GCM, публичный
+  токен, счётчики трафика.
+- **usage_hours / sessions** — почасовой трафик и периоды активности: «кто
+  пользовался и когда» без хранения каждого замера.
+- **audit_log** — привилегированные действия.
+
+## Безопасность
+
+- Секреты протоколов в БД запечатаны AES-256-GCM ключом из `VPN_ENC_KEYS`.
+  Дамп базы без ключа не даёт рабочих туннелей.
+- Ротация ключа: добавить `k2:<base64>` **первым** в `VPN_ENC_KEYS`, перезапустить,
+  перевыпустить устройства (новые секреты запечатаются `k2`), затем убрать `k1`.
+- Токены узлов и приглашений хранятся только хешами; сравнение — timing-safe.
+- Сессия — запечатанная cookie (HttpOnly, SameSite=Lax, Secure в проде), роль
+  читается из БД на каждом запросе: понижение в правах действует сразу.
+- CSRF-токен привязан к аккаунту и подписан ключом панели.
+- CSP без `unsafe-inline` для скриптов, `frame-ancestors 'none'`.
+
+## Развёртывание
+
+Проект описан в `self-service/projects/vpn.yaml`: зона `grm`, два приложения
+одного образа — `web` (панель, ingress `vpn.cu3rd.ru`) и `node` (агент, без
+входящих портов).
+
+Секреты репозитория (Actions → Secrets):
+
+| Секрет | Как получить |
+|---|---|
+| `VPN_SECRET_KEY` | `openssl rand -base64 48` |
+| `VPN_ENC_KEYS` | `echo "k1:$(openssl rand -base64 32)"` |
+| `VPN_OIDC_CLIENT_SECRET` | из OAuth2-приложения `vpn-portal` в Forgejo |
+| `VPN_NODE_TOKEN` | `vpn admin node --name grm` (печатает один раз) |
+| `REGISTRY_TOKEN` | токен на push в `git.cu3rd.ru` |
+
+Порядок первого запуска:
+
+1. `vpn admin node --name grm` → положить токен в секрет `VPN_NODE_TOKEN`.
+2. Задеплоить; панель сама создаст аккаунт `pxc1984` с ролью `superadmin`.
+3. Войти через git.cu3rd.ru, открыть `/admin/endpoints` и зарегистрировать
+   конференцию (или `vpn admin endpoint --node grm --name "CU ktalk" --protocol olcrtc --config '{...}' --enable`).
+4. Выдать себе устройство на `/devices` — панель покажет URI и QR.
+
+Egress: узлу нужен UDP на произвольные порты (WebRTC: JVB 10000, TURN 443/3478,
+relay 49152-65535). Стандартные 80/443/TCP туннель не поднимают — проверено в
+netns с заблокированным UDP. В манифесте это `extraEgress` с пустым `ports`.
+
+## Эксплуатация
+
+```bash
+vpn migrate                       # применить миграции и выйти
+vpn admin invite --role admin     # ссылка-приглашение
+vpn admin promote <login> --role admin
+vpn admin users                   # список аккаунтов
+vpn admin node --name <node>      # зарегистрировать узел, напечатать токен
+vpn admin endpoint ... --enable   # зарегистрировать конфигурацию
+vpn admin sub --user <login> --endpoint <id> --label <метка>
+```
+
+Новый протокол: пакет в `services/protocol/<name>`, реализация `Driver`,
+`protocol.Register` в `init`. Схема БД и панель не меняются.
+
+## Локальная разработка
+
+```bash
+export VPN_APP_URL=http://127.0.0.1:3000
+export VPN_SECRET_KEY=$(openssl rand -base64 48)
+export VPN_ENC_KEYS="k1:$(openssl rand -base64 32)"
+export VPN_SUPERADMIN=pxc1984
+export VPN_DB_TYPE=sqlite VPN_DB_DSN=data/vpn.db
+export VPN_OIDC_CLIENT_ID=... VPN_OIDC_CLIENT_SECRET=...
+export VPN_OIDC_AUTH_URL=https://git.cu3rd.ru/login/oauth/authorize
+export VPN_OIDC_TOKEN_URL=https://git.cu3rd.ru/login/oauth/access_token
+export VPN_OIDC_USERINFO_URL=https://git.cu3rd.ru/login/oauth/userinfo
+go run . web
+```
+
+## Ограничения
+
+- Комнату в ktalk нельзя создать на лету: нужна существующая ссылка с гостевым
+  доступом. Панель хранит её в конфигурации endpoint'а.
+- `olcrtc` с провайдером `ktalk` есть только в ветке `feat/ktalk-engine` форка,
+  версия закреплена SHA в `build/engines/go.mod`.
+- Пропускная способность datachannel — единицы Мбит/с: bridge держит очередь
+  сообщений и дропает старые. Для тяжёлого трафика нужен hysteria.

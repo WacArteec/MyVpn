@@ -1,0 +1,316 @@
+// Package hysteria drives the hysteria2 engine: QUIC over UDP with its own
+// congestion control, which is the transport that survives a lossy mobile link
+// where a TCP-based tunnel stalls.
+//
+// One endpoint is one listener. Credentials are username/password pairs: the
+// username is the subscription token, so the engine's traffic API reports
+// usage per subscription without any extra mapping.
+package hysteria
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Kind is the protocol name in the database.
+const Kind = "hysteria"
+
+// Defaults applied when the admin leaves a field empty.
+const (
+	defaultListen   = ":443"
+	defaultUpMbps   = 100
+	defaultDownMbps = 500
+	defaultConfig   = "hysteria.yaml"
+)
+
+// Config is the admin-editable part of a hysteria endpoint, stored as JSON.
+type Config struct {
+	// Listen is the UDP address the engine binds, e.g. ":443".
+	Listen string `json:"listen"`
+	// Domain is the certificate name; hysteria obtains it over ACME itself.
+	Domain string `json:"domain"`
+	// ACMEEmail is the ACME account contact.
+	ACMEEmail string `json:"acme_email"`
+	// ObfsPassword is the salamander obfuscation password. It is a server-side
+	// secret, so it lives here in the database and never in the environment.
+	ObfsPassword string `json:"obfs_password"`
+	// UpMbps and DownMbps are the bandwidth hints the engine uses.
+	UpMbps   int `json:"up_mbps"`
+	DownMbps int `json:"down_mbps"`
+	// MasqueradeURL is what a probe sees when it speaks HTTP to the port.
+	MasqueradeURL string `json:"masquerade_url"`
+	// Insecure skips certificate verification on the client. Only for a
+	// self-signed deployment; the panel warns about it in the interface.
+	Insecure bool `json:"insecure"`
+	// SNI overrides the client's TLS server name; empty means Domain.
+	SNI string `json:"sni"`
+}
+
+func (c *Config) withDefaults() {
+	if c.Listen == "" {
+		c.Listen = defaultListen
+	}
+	if c.UpMbps == 0 {
+		c.UpMbps = defaultUpMbps
+	}
+	if c.DownMbps == 0 {
+		c.DownMbps = defaultDownMbps
+	}
+}
+
+// Driver implements protocol.Driver.
+type Driver struct{}
+
+func init() { protocol.Register(Driver{}) }
+
+// Kind implements protocol.Driver.
+func (Driver) Kind() string { return Kind }
+
+// ValidateConfig implements protocol.Driver.
+func (Driver) ValidateConfig(raw json.RawMessage) error {
+	c, err := parseConfig(raw)
+	if err != nil {
+		return err
+	}
+	if c.Domain == "" {
+		return fmt.Errorf("domain is required: hysteria needs a certificate name")
+	}
+	if strings.ContainsAny(c.Domain, " /") {
+		return fmt.Errorf("domain %q is not a host name", c.Domain)
+	}
+	if c.ACMEEmail == "" && !c.Insecure {
+		return fmt.Errorf("acme email is required unless the endpoint is self-signed")
+	}
+	if _, port, err := net.SplitHostPort(c.Listen); err != nil {
+		return fmt.Errorf("listen must be host:port, got %q", c.Listen)
+	} else if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("listen port %q is not a port number", port)
+	}
+	if c.ObfsPassword != "" && len(c.ObfsPassword) < 8 {
+		return fmt.Errorf("obfs password must be at least 8 characters")
+	}
+	if c.MasqueradeURL != "" {
+		u, err := url.Parse(c.MasqueradeURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("masquerade url must be absolute")
+		}
+	}
+	return nil
+}
+
+// NewSecret implements protocol.Driver: a 24-byte password, hex encoded.
+func (Driver) NewSecret() (string, error) { return crypto.NewHex(24) }
+
+// Client implements protocol.Driver.
+func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.Client, error) {
+	c, err := parseConfig(ep.Config)
+	if err != nil {
+		return protocol.Client{}, err
+	}
+	c.withDefaults()
+	if cred.Secret == "" || cred.Token == "" {
+		return protocol.Client{}, fmt.Errorf("credential is incomplete")
+	}
+	host, port, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		return protocol.Client{}, fmt.Errorf("listen: %w", err)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = c.Domain
+	}
+	sni := c.SNI
+	if sni == "" {
+		sni = c.Domain
+	}
+	q := url.Values{}
+	q.Set("sni", sni)
+	if c.ObfsPassword != "" {
+		q.Set("obfs", "salamander")
+		q.Set("obfs-password", c.ObfsPassword)
+	}
+	if c.Insecure {
+		q.Set("insecure", "1")
+	}
+	label := cred.Label
+	if label == "" {
+		label = ep.Name
+	}
+	uri := fmt.Sprintf("hysteria2://%s:%s@%s/?%s#%s",
+		url.User(cred.Token).String(), url.QueryEscape(cred.Secret),
+		net.JoinHostPort(host, port), q.Encode(), url.PathEscape(label))
+	return protocol.Client{URI: uri, ConfigName: defaultConfig, ConfigBody: string(clientYAML(c, cred, host, port, sni))}, nil
+}
+
+// Server implements protocol.Driver.
+func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions) (protocol.ServerSpec, error) {
+	c, err := parseConfig(ep.Config)
+	if err != nil {
+		return protocol.ServerSpec{}, err
+	}
+	c.withDefaults()
+	users := make(map[string]string, len(creds))
+	for _, cred := range creds {
+		if cred.Token == "" || cred.Secret == "" {
+			return protocol.ServerSpec{}, fmt.Errorf("credential %q is incomplete", cred.Label)
+		}
+		users[cred.Token] = cred.Secret
+	}
+	statsAddr := opts.StatsAddr
+	statsToken, err := crypto.NewToken(24)
+	if err != nil {
+		return protocol.ServerSpec{}, err
+	}
+	body, err := yaml.Marshal(serverConfig{
+		Listen: c.Listen,
+		ACME:   acmeConfig{Domains: []string{c.Domain}, Email: c.ACMEEmail},
+		Auth:   authConfig{Type: "userpass", Userpass: users},
+		Obfs:   obfsConfig{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}},
+		Bandwidth: bandwidthConfig{
+			Up:   fmt.Sprintf("%d mbps", c.UpMbps),
+			Down: fmt.Sprintf("%d mbps", c.DownMbps),
+		},
+		Masquerade: masqueradeConfig{Type: "proxy", Proxy: proxyConfig{URL: c.MasqueradeURL, RewriteHost: true}},
+		TrafficStats: trafficStatsConfig{
+			Listen: statsAddr, Secret: statsToken,
+		},
+	})
+	if err != nil {
+		return protocol.ServerSpec{}, err
+	}
+	return protocol.ServerSpec{
+		Engine:     Kind,
+		ConfigName: defaultConfig,
+		ConfigBody: string(body),
+		StatsAddr:  statsAddr,
+		StatsToken: statsToken,
+	}, nil
+}
+
+func parseConfig(raw json.RawMessage) (*Config, error) {
+	c := new(Config)
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("endpoint config is empty")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(c); err != nil {
+		return nil, fmt.Errorf("endpoint config: %w", err)
+	}
+	c.withDefaults()
+	return c, nil
+}
+
+func clientYAML(c *Config, cred protocol.Credential, host, port, sni string) []byte {
+	body, err := yaml.Marshal(clientConfig{
+		Server:     net.JoinHostPort(host, port),
+		Auth:       cred.Secret,
+		TLS:        tlsConfig{SNI: sni, Insecure: c.Insecure},
+		Obfs:       obfsClient{Type: "salamander", Salamander: salamanderConfig{Password: c.ObfsPassword}},
+		Socks5:     socks5Config{Listen: "127.0.0.1:1080"},
+		HTTP:       httpConfig{Listen: "127.0.0.1:8080"},
+		FastOpen:   true,
+		LazyStart:  true,
+		Bandwidth:  bandwidthConfig{Up: fmt.Sprintf("%d mbps", c.UpMbps), Down: fmt.Sprintf("%d mbps", c.DownMbps)},
+		QUIC:       quicConfig{InitStreamReceiveWindow: 8388608, MaxStreamReceiveWindow: 8388608, InitConnReceiveWindow: 20971520, MaxConnReceiveWindow: 20971520},
+	})
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+type acmeConfig struct {
+	Domains []string `yaml:"domains"`
+	Email   string   `yaml:"email"`
+}
+
+type authConfig struct {
+	Type     string            `yaml:"type"`
+	Userpass map[string]string `yaml:"userpass"`
+}
+
+type salamanderConfig struct {
+	Password string `yaml:"password"`
+}
+
+type obfsConfig struct {
+	Type       string           `yaml:"type"`
+	Salamander salamanderConfig `yaml:"salamander"`
+}
+
+type obfsClient struct {
+	Type       string           `yaml:"type"`
+	Salamander salamanderConfig `yaml:"salamander"`
+}
+
+type bandwidthConfig struct {
+	Up   string `yaml:"up"`
+	Down string `yaml:"down"`
+}
+
+type proxyConfig struct {
+	URL         string `yaml:"url"`
+	RewriteHost bool   `yaml:"rewriteHost"`
+}
+
+type masqueradeConfig struct {
+	Type  string      `yaml:"type"`
+	Proxy proxyConfig `yaml:"proxy"`
+}
+
+type trafficStatsConfig struct {
+	Listen string `yaml:"listen"`
+	Secret string `yaml:"secret"`
+}
+
+type serverConfig struct {
+	Listen       string             `yaml:"listen"`
+	ACME         acmeConfig         `yaml:"acme"`
+	Auth         authConfig         `yaml:"auth"`
+	Obfs         obfsConfig         `yaml:"obfs"`
+	Bandwidth    bandwidthConfig    `yaml:"bandwidth"`
+	Masquerade   masqueradeConfig   `yaml:"masquerade"`
+	TrafficStats trafficStatsConfig `yaml:"trafficStats"`
+}
+
+type tlsConfig struct {
+	SNI      string `yaml:"sni"`
+	Insecure bool   `yaml:"insecure"`
+}
+
+type socks5Config struct {
+	Listen string `yaml:"listen"`
+}
+
+type httpConfig struct {
+	Listen string `yaml:"listen"`
+}
+
+type quicConfig struct {
+	InitStreamReceiveWindow     int `yaml:"initStreamReceiveWindow"`
+	MaxStreamReceiveWindow      int `yaml:"maxStreamReceiveWindow"`
+	InitConnReceiveWindow       int `yaml:"initConnReceiveWindow"`
+	MaxConnReceiveWindow        int `yaml:"maxConnReceiveWindow"`
+}
+
+type clientConfig struct {
+	Server    string          `yaml:"server"`
+	Auth      string          `yaml:"auth"`
+	TLS       tlsConfig       `yaml:"tls"`
+	Obfs      obfsClient      `yaml:"obfs"`
+	Socks5    socks5Config    `yaml:"socks5"`
+	HTTP      httpConfig      `yaml:"http"`
+	FastOpen  bool            `yaml:"fastOpen"`
+	LazyStart bool            `yaml:"lazyStart"`
+	Bandwidth bandwidthConfig `yaml:"bandwidth"`
+	QUIC      quicConfig      `yaml:"quic"`
+}

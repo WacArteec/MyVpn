@@ -1,0 +1,99 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	"git.cu3rd.ru/cu3rd/vpn/models/user"
+	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
+	"git.cu3rd.ru/cu3rd/vpn/routers"
+	"git.cu3rd.ru/cu3rd/vpn/services/auth"
+	"git.cu3rd.ru/cu3rd/vpn/services/bot"
+	"git.cu3rd.ru/cu3rd/vpn/services/subscription"
+	"git.cu3rd.ru/cu3rd/vpn/web"
+
+	"github.com/urfave/cli/v3"
+)
+
+var webCommand = &cli.Command{
+	Name:  "web",
+	Usage: "run the panel",
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		return runWeb(ctx, cmd.String("log-level"))
+	},
+}
+
+func runWeb(ctx context.Context, logLevel string) error {
+	setupLogger(logLevel)
+	if err := setting.Load(); err != nil {
+		return err
+	}
+	if err := db.InitEngine(ctx); err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	keyring, err := crypto.NewKeyring(setting.EncKeys...)
+	if err != nil {
+		return fmt.Errorf("encryption keys: %w", err)
+	}
+	if _, err := user.EnsureSuperadmin(ctx, setting.SuperAdminLogin); err != nil {
+		return fmt.Errorf("superadmin: %w", err)
+	}
+
+	manager := auth.NewManager(keyring, crypto.NewSigner(setting.SecretKey))
+	subs := subscription.New(keyring)
+	handlers := routers.New(manager, subs, web.NewRenderer(), keyring)
+
+	server := &http.Server{
+		Addr:              setting.HTTPAddr,
+		Handler:           handlers.Router(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+
+	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// The bot is part of the panel process: it shares the database and the
+	// subscription service, and stops with the process.
+	botDone := make(chan struct{})
+	go func() {
+		defer close(botDone)
+		if err := bot.Run(runCtx, subs); err != nil && !errors.Is(err, context.Canceled) {
+			slog.ErrorContext(runCtx, "telegram bot", "error", err)
+		}
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("panel listening", "addr", setting.HTTPAddr, "url", setting.AppURL, "version", setting.Version)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-runCtx.Done():
+	}
+
+	slog.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return err
+	}
+	<-botDone
+	return nil
+}

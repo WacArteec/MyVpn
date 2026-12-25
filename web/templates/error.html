@@ -1,0 +1,15 @@
+{{define "content"}}
+<section class="card">
+  <div class="card-body stack">
+    <div class="row between">
+      <h1>{{.Status}}</h1>
+      <span class="badge plain">{{.Title}}</span>
+    </div>
+    <p class="dim">{{.Message}}</p>
+    <div class="btn-row">
+      <a class="btn" href="/">На главную</a>
+      {{if not .User}}<a class="btn primary" href="/auth/login">Войти</a>{{end}}
+    </div>
+  </div>
+</section>
+{{end}}
