@@ -4,6 +4,13 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+# Доставка web и node идёт одной цепочкой. Отменённый новым пушем прогон
+# успевает доставить один образ и оставляет второй на прошлом теге — так
+# разъехались 2173e9e (node) и d40bc1a (web). Со своей группой следующий прогон
+# встаёт в очередь и дожидается конца текущей доставки, а не обрывает её.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   test:
     runs-on: homelab-docker
@@ -57,7 +64,11 @@ jobs:
           tag: ${{ github.sha }}
           secrets-json: ${{ toJSON(secrets) }}
           variables-json: ${{ toJSON(vars) }}
+      # always(): доставка узла не должна зависеть от исхода доставки панели.
+      # Иначе таймаут или ошибка web-шага оставлял node на прежнем теге, и
+      # прод расходился по образам. Упавший шаг всё равно делает job красным.
       - name: Propose node deployment
+        if: always()
         uses: https://git.cu3rd.ru/cu3rd/self-service/actions/deploy@master
         with:
           project: vpn

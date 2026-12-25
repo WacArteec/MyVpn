@@ -47,6 +47,9 @@ type statsCollector struct {
 
 	mu   sync.Mutex
 	last map[int64]statsSnapshot
+	// gates сериализуют опрос каждого endpoint'а по отдельности. Ключ — ID
+	// endpoint'а, поэтому медленный движок не задерживает остальные.
+	gates map[int64]*sync.Mutex
 }
 
 func newStatsCollector() *statsCollector {
@@ -54,7 +57,26 @@ func newStatsCollector() *statsCollector {
 		client: &http.Client{Timeout: statsTimeout},
 		now:    func() int64 { return time.Now().Unix() },
 		last:   make(map[int64]statsSnapshot),
+		gates:  make(map[int64]*sync.Mutex),
 	}
+}
+
+// lockEndpoint выдаёт блокировку одного endpoint'а и запирает её. Сетевой
+// запрос, обновление снимка счётчиков и расчёт дельты обязаны идти одной
+// критической секцией: иначе более медленный опрос может завершиться позже
+// более свежего и перезаписать его снимок старым. Следующий тик тогда вычтет
+// уже учтённый прирост из старой базы и начислит его повторно. Разные
+// endpoint'ы при этом не мешают друг другу.
+func (c *statsCollector) lockEndpoint(id int64) func() {
+	c.mu.Lock()
+	gate, ok := c.gates[id]
+	if !ok {
+		gate = &sync.Mutex{}
+		c.gates[id] = gate
+	}
+	c.mu.Unlock()
+	gate.Lock()
+	return gate.Unlock
 }
 
 // collect читает счётчики всех запущенных endpoint'ов и превращает их в дельты
@@ -80,6 +102,11 @@ func (c *statsCollector) collect(ctx context.Context, snapshots []endpointSnapsh
 }
 
 func (c *statsCollector) collectEndpoint(ctx context.Context, endpoint endpointSnapshot) ([]nodeapi.Sample, bool, error) {
+	// Опрос одного endpoint'а целиком под его собственной блокировкой: два
+	// одновременных снимка не могут прочитать один и тот же предыдущий счётчик
+	// или обогнать друг друга по времени завершения.
+	unlock := c.lockEndpoint(endpoint.cfg.ID)
+	defer unlock()
 	switch endpoint.cfg.Engine {
 	case "olcrtc":
 		body, err := c.fetch(ctx, "http://"+endpoint.cfg.StatsAddr+"/stats", "")
@@ -143,7 +170,11 @@ func (c *statsCollector) fetch(ctx context.Context, url, token string) ([]byte, 
 	return body, nil
 }
 
-// prune забывает счётчики удалённых endpoint'ов, чтобы карта не росла.
+// prune забывает счётчики удалённых endpoint'ов, чтобы карта не росла. Гейты
+// блокировок не удаляются: в момент prune опрос endpoint'а может быть в полёте,
+// а его гейт уже выдан горутине — забрать его из карты означало бы выпустить
+// второй гейт на тот же endpoint. Гейт — это один sync.Mutex на ID, и живёт он
+// столько же, сколько коллектор.
 func (c *statsCollector) prune(alive map[int64]struct{}) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

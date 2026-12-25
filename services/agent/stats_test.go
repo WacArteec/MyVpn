@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 
@@ -213,4 +215,123 @@ func TestCollectorSkipsStoppedAndBrokenEndpoints(t *testing.T) {
 
 	assert.Empty(t, samples)
 	assert.Len(t, logger.msgs, 2, "ошибки двух движков должны быть залогированы")
+}
+
+// TestCollectorSerializesPollsOfSameEndpoint воспроизводит гонку двойного
+// учёта детерминированно: первый опрос после базы отвечает медленно и старым
+// счётчиком, второй успевает закончиться раньше него. Если опросы одного
+// endpoint'а не сериализованы, поздний старый снимок затирает свежий, и
+// следующий тик начисляет уже учтённый прирост повторно. С блокировкой на
+// endpoint сумма дельт всегда равна реальному приросту счётчика.
+func TestCollectorSerializesPollsOfSameEndpoint(t *testing.T) {
+	var counter, served atomic.Int64
+	counter.Store(100)
+	var requests atomic.Int32
+	var concurrent, maxConcurrent atomic.Int32
+	firstSeen := make(chan struct{})
+	var firstOnce sync.Once
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		running := concurrent.Add(1)
+		defer concurrent.Add(-1)
+		for {
+			max := maxConcurrent.Load()
+			if running <= max || maxConcurrent.CompareAndSwap(max, running) {
+				break
+			}
+		}
+		value := counter.Load()
+		counter.Add(10)
+		served.Store(value)
+		if requests.Add(1) == 2 {
+			firstOnce.Do(func() { close(firstSeen) })
+			time.Sleep(150 * time.Millisecond)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"link": true,
+			"keys": map[string]any{"aa": map[string]int{"up": int(value), "down": 0}},
+		})
+	}))
+	defer server.Close()
+
+	collector := newStatsCollector()
+	collector.client = server.Client()
+	cfg := olcrtcEndpoint(7, "mode: srv\n")
+	cfg.StatsAddr = server.Listener.Addr().String()
+	snapshot := endpointSnapshot{cfg: cfg, state: nodeapi.StateRunning, generation: 1}
+	logger := &stuckLogger{}
+	ctx := context.Background()
+
+	baseline := collector.collect(ctx, []endpointSnapshot{snapshot}, logger)
+	require.Empty(t, baseline, "первый опрос только задаёт базу")
+
+	type pollResult struct{ samples []nodeapi.Sample }
+	slow := make(chan pollResult, 1)
+	go func() { slow <- pollResult{collector.collect(ctx, []endpointSnapshot{snapshot}, logger)} }()
+	<-firstSeen
+
+	fast := make(chan pollResult, 1)
+	go func() { fast <- pollResult{collector.collect(ctx, []endpointSnapshot{snapshot}, logger)} }()
+
+	var up int64
+	for _, result := range []pollResult{<-slow, <-fast} {
+		for _, sample := range result.samples {
+			up += sample.Up
+		}
+	}
+	for _, sample := range collector.collect(ctx, []endpointSnapshot{snapshot}, logger) {
+		up += sample.Up
+	}
+
+	// Последний опрос увидел 130: реальный прирост со 100 равен 30.
+	require.Equal(t, int64(130), served.Load())
+	assert.Equal(t, served.Load()-100, up, "сумма дельт равна реальному приросту без двойного счёта")
+	assert.Equal(t, int32(1), maxConcurrent.Load(), "опросы одного endpoint'а не идут параллельно")
+}
+
+// TestCollectorDoesNotBlockOtherEndpoints держит один движок в обработчике и
+// проверяет, что опрос другого endpoint'а не ждёт его: блокировка per-endpoint,
+// а не общая.
+func TestCollectorDoesNotBlockOtherEndpoints(t *testing.T) {
+	block := make(chan struct{})
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(block)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"link": true, "keys": map[string]any{}})
+	}))
+	defer slow.Close()
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"link": true,
+			"keys": map[string]any{"aa": map[string]int{"up": 5, "down": 0}},
+		})
+	}))
+	defer fast.Close()
+
+	collector := newStatsCollector()
+	collector.client = slow.Client()
+	collector.now = func() int64 { return 1700 }
+	slowCfg := olcrtcEndpoint(1, "")
+	slowCfg.StatsAddr = slow.Listener.Addr().String()
+	fastCfg := olcrtcEndpoint(2, "")
+	fastCfg.StatsAddr = fast.Listener.Addr().String()
+	slowSnap := endpointSnapshot{cfg: slowCfg, state: nodeapi.StateRunning, generation: 1}
+	fastSnap := endpointSnapshot{cfg: fastCfg, state: nodeapi.StateRunning, generation: 1}
+	ctx := context.Background()
+
+	go func() { _, _, _ = collector.collectEndpoint(ctx, slowSnap) }()
+	<-block
+
+	done := make(chan struct{})
+	go func() {
+		_, _, _ = collector.collectEndpoint(ctx, fastSnap)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("опрос второго endpoint'а ждёт медленный первый: блокировка не per-endpoint")
+	}
+	close(release)
 }
