@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 
 	"gopkg.in/yaml.v3"
@@ -169,7 +170,11 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 		}
 		users[cred.Token] = cred.Secret
 	}
+	// Пустой адрес означает, что свободный порт выбирает узел.
 	statsAddr := opts.StatsAddr
+	if statsAddr == "" {
+		statsAddr = nodeapi.StatsAddrPlaceholder
+	}
 	statsToken, err := crypto.NewToken(24)
 	if err != nil {
 		return protocol.ServerSpec{}, err

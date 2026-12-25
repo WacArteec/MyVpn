@@ -21,6 +21,13 @@ const (
 	StateError   = "error"
 )
 
+// StatsAddrPlaceholder is what the panel writes where the engine's counters
+// listener address goes. The panel cannot know a free port on the node's
+// machine, so the node fills this in with a loopback address of its own before
+// it writes the engine config. A node that finds the placeholder must replace
+// every occurrence; the engine config is otherwise unmodified.
+const StatsAddrPlaceholder = "__stats_addr__"
+
 // Config is the desired state of a node: everything it must run right now.
 type Config struct {
 	Node      string           `json:"node"`

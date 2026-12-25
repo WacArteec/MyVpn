@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -115,8 +116,10 @@ func TestNodeAgentReportsHeartbeatAndUsage(t *testing.T) {
 	mu.Unlock()
 
 	assert.Equal(t, setting.Version, online["version"])
-	assert.Equal(t, nodeStatusOnline, online["status"], "первый heartbeat сообщает рабочий узел")
-	assert.GreaterOrEqual(t, online["uptime"], float64(0))
+	// Панель разбирает heartbeat строго: лишнее поле — 400 и потерянный
+	// heartbeat. Поэтому тело обязано совпадать с контрактом поле в поле.
+	assert.Equal(t, []string{"endpoints", "version"}, sortedKeys(online),
+		"в heartbeat не должно быть полей вне контракта")
 	assert.Equal(t, int64(50), up, "up-дельта считается между опросами")
 	assert.Equal(t, int64(60), down)
 
@@ -226,4 +229,15 @@ func usageSums(usages []nodeapi.Usage) (int64, int64) {
 		}
 	}
 	return up, down
+}
+
+// sortedKeys перечисляет ключи разобранного JSON в порядке возрастания, чтобы
+// тест мог сверить набор полей целиком, а не по одному.
+func sortedKeys(body map[string]any) []string {
+	keys := make([]string, 0, len(body))
+	for key := range body {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }

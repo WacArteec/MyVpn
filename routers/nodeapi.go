@@ -290,7 +290,30 @@ func (h *Handlers) applyUsageBatch(ctx context.Context, owner *node.Node, sample
 			return err
 		}
 	}
+	// Чистка леджера — не на каждом батче: раз в час хватает, чтобы он не рос.
+	// Ошибку чистки не отдаём агенту: учёт уже применён.
+	if pruneDue(now) {
+		if err := usage.PruneSamples(ctx, now); err != nil {
+			slog.WarnContext(ctx, "prune usage samples", "error", err)
+		}
+	}
 	return nil
+}
+
+// pruneState throttles the ledger cleanup to one run per hour per process.
+var pruneState struct {
+	mu   sync.Mutex
+	last int64
+}
+
+func pruneDue(now int64) bool {
+	pruneState.mu.Lock()
+	defer pruneState.mu.Unlock()
+	if now-pruneState.last < nodeHourSeconds {
+		return false
+	}
+	pruneState.last = now
+	return true
 }
 
 // applyUsageSample books one delta, skipping unknown subscriptions and stale
@@ -327,11 +350,21 @@ func (h *Handlers) applyUsageSample(ctx context.Context, owner *node.Node, sampl
 		return nil
 	}
 	at := sampleAt(sample.At, now)
-	if usageRepeated(sub.ID, sample, at, now) {
+	// Леджер в базе, а не в памяти: ретрай батча после перезапуска панели
+	// обязан остаться безобидным, иначе трафик посчитается дважды.
+	switch err := usage.RecordSample(ctx, sub.ID, at, now); {
+	case errors.Is(err, usage.ErrSampleSeen):
 		return nil
+	case err != nil:
+		return fmt.Errorf("remember usage sample of subscription %d: %w", sub.ID, err)
 	}
 	if err := subscription.AddBytes(ctx, sub.ID, sample.Up, sample.Down); err != nil {
 		return fmt.Errorf("add bytes to subscription %d: %w", sub.ID, err)
+	}
+	// Без этой отметки устройство никогда не считается онлайн: страница
+	// устройств и бот отталкиваются именно от времени последнего трафика.
+	if err := subscription.TouchSeen(ctx, sub.ID, at); err != nil {
+		return fmt.Errorf("touch subscription %d: %w", sub.ID, err)
 	}
 	if err := usage.AddHour(ctx, sub.ID, at-at%nodeHourSeconds, sample.Up, sample.Down); err != nil {
 		return fmt.Errorf("add hour bucket of subscription %d: %w", sub.ID, err)
@@ -349,40 +382,6 @@ func sampleAt(at, now int64) int64 {
 		return now
 	}
 	return at
-}
-
-// repeatedSamples is the idempotency window. The agent retries a batch it could
-// not deliver, and the same delta must not be counted twice. The panel runs as
-// one instance, so an in-process window is enough; it is bounded in both size
-// and age so a long uptime cannot grow it without limit.
-var repeatedSamples = struct {
-	sync.Mutex
-	seen map[string]int64
-	last int64
-}{seen: make(map[string]int64, 512)}
-
-const (
-	repeatedSampleWindow = int64(15 * 60)
-	repeatedSampleLimit  = 8192
-)
-
-func usageRepeated(subscriptionID int64, sample nodeapi.Sample, at, now int64) bool {
-	key := fmt.Sprintf("%d|%d|%d|%d|%d", subscriptionID, sample.EndpointID, at, sample.Up, sample.Down)
-	repeatedSamples.Lock()
-	defer repeatedSamples.Unlock()
-	if seenAt, ok := repeatedSamples.seen[key]; ok && now-seenAt < repeatedSampleWindow {
-		return true
-	}
-	if len(repeatedSamples.seen) >= repeatedSampleLimit || now-repeatedSamples.last > repeatedSampleWindow {
-		for item, seenAt := range repeatedSamples.seen {
-			if now-seenAt >= repeatedSampleWindow {
-				delete(repeatedSamples.seen, item)
-			}
-		}
-		repeatedSamples.last = now
-	}
-	repeatedSamples.seen[key] = now
-	return false
 }
 
 // decodeNodeBody reads one JSON request body with a hard size limit.

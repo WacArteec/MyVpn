@@ -19,6 +19,7 @@ type migration struct {
 // Append-only: never edit or reorder existing entries.
 var migrations = []migration{
 	{"create vpn tables", v1CreateTables},
+	{"record booked usage samples", v2CreateUsageSamples},
 }
 
 // Version stores the current schema version.

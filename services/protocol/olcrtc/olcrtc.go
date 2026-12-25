@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 
 	"gopkg.in/yaml.v3"
@@ -42,14 +43,13 @@ var transports = map[string]bool{
 
 // Defaults applied when the admin leaves a field empty.
 const (
-	defaultProvider    = "ktalk"
-	defaultTransport   = "datachannel"
-	defaultDNS         = "8.8.8.8:53"
-	defaultSocksHost   = "127.0.0.1"
-	defaultSocksPort   = 1080
-	defaultKeysName    = "keys.txt"
-	defaultConfigName  = "olcrtc.yaml"
-	defaultStatsListen = "127.0.0.1:0"
+	defaultProvider   = "ktalk"
+	defaultTransport  = "datachannel"
+	defaultDNS        = "8.8.8.8:53"
+	defaultSocksHost  = "127.0.0.1"
+	defaultSocksPort  = 1080
+	defaultKeysName   = "keys.txt"
+	defaultConfigName = "olcrtc.yaml"
 	// keyIDLen is how many hex characters of the key hash the engine reports.
 	keyIDLen = 16
 )
@@ -189,9 +189,10 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 		return protocol.ServerSpec{}, err
 	}
 	c.withDefaults()
+	// Пустой адрес означает, что порт выбирает узел: панель не видит его машину.
 	statsAddr := opts.StatsAddr
 	if statsAddr == "" {
-		statsAddr = defaultStatsListen
+		statsAddr = nodeapi.StatsAddrPlaceholder
 	}
 	keys := make([]string, 0, len(creds))
 	for _, cred := range creds {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,10 @@ func defaultRestartPolicy() restartPolicy {
 	}
 }
 
+// statsListenHost is where an engine's counters listener binds: loopback only,
+// so usage numbers never leave the node.
+const statsListenHost = "127.0.0.1:0"
+
 type managedEndpoint struct {
 	cfg nodeapi.EndpointConfig
 	dir string
@@ -74,9 +79,37 @@ type managedEndpoint struct {
 	restartCount int
 	restartTimer *time.Timer
 
+	// statsAddr is the loopback address this node gave the engine's counters
+	// listener. Chosen once and reused, so a restarted engine comes back on the
+	// same port and the collector keeps polling the same place.
+	statsAddr string
+
 	state string
 	err   string
 	link  bool
+}
+
+// resolveStatsAddr fills in the placeholder the panel leaves for the counters
+// address: only the node knows which loopback port on its own machine is free.
+// The address is picked once per endpoint and kept across restarts.
+func (e *managedEndpoint) resolveStatsAddr(body string) (string, string, error) {
+	if !strings.Contains(body, nodeapi.StatsAddrPlaceholder) {
+		return body, e.cfg.StatsAddr, nil
+	}
+	if e.statsAddr == "" {
+		listener, err := net.Listen("tcp", statsListenHost)
+		if err != nil {
+			return "", "", fmt.Errorf("выбрать порт счётчиков: %w", err)
+		}
+		e.statsAddr = listener.Addr().String()
+		// Движок займёт порт сам; узел отдаёт его сразу, чтобы порт не висел
+		// занятым без слушателя. Между закрытием и стартом движка окно есть,
+		// но другого способа передать порт чужому процессу нет.
+		if err := listener.Close(); err != nil {
+			return "", "", fmt.Errorf("освободить порт счётчиков %s: %w", e.statsAddr, err)
+		}
+	}
+	return strings.ReplaceAll(body, nodeapi.StatsAddrPlaceholder, e.statsAddr), e.statsAddr, nil
 }
 
 type supervisor struct {
@@ -139,10 +172,8 @@ func (s *supervisor) applyConfig(config nodeapi.Config) {
 }
 
 func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
-	configHash := sha256.Sum256([]byte(config.ConfigBody))
-	keysBody := keysBytes(config.KeysFile)
-	keysHash := sha256.Sum256(keysBody)
-
+	// Endpoint нужен до расчёта хеша: в нём живёт выбранный этим узлом адрес
+	// счётчиков, который подставляется в тело конфигурации.
 	s.mu.Lock()
 	endpoint := s.endpoints[config.ID]
 	if endpoint == nil {
@@ -153,6 +184,21 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 		}
 		s.endpoints[config.ID] = endpoint
 	}
+	s.mu.Unlock()
+
+	body, statsAddr, err := endpoint.resolveStatsAddr(config.ConfigBody)
+	if err != nil {
+		s.setError(endpoint, err)
+		return
+	}
+	config.ConfigBody = body
+	config.StatsAddr = statsAddr
+
+	configHash := sha256.Sum256([]byte(config.ConfigBody))
+	keysBody := keysBytes(config.KeysFile)
+	keysHash := sha256.Sum256(keysBody)
+
+	s.mu.Lock()
 	previous := endpoint.cfg
 	endpoint.cfg = config
 	// Смена движка или имени файла требует перезапуска даже при том же теле

@@ -107,6 +107,7 @@ var subscriptionCommandAdmin = &cli.Command{
 		&cli.StringFlag{Name: "user", Required: true, Usage: "account login"},
 		&cli.IntFlag{Name: "endpoint", Required: true, Usage: "endpoint id"},
 		&cli.StringFlag{Name: "label", Value: "cli", Usage: "device label"},
+		&cli.StringFlag{Name: "out", Usage: "write the client config here instead of stdout"},
 	},
 	Action: func(ctx context.Context, cmd *cli.Command) error {
 		return withDB(ctx, cmd, func(ctx context.Context) error {
@@ -127,14 +128,20 @@ var subscriptionCommandAdmin = &cli.Command{
 			if err != nil {
 				return err
 			}
+			// Молча писать файл в текущий каталог нельзя: в репозитории остаётся
+			// мусор. Конфиг идёт в stdout, а файл — только если путь задан явно.
 			fmt.Printf("# subscription %d for %s\n%s\n", sub.ID, u.Login, client.URI)
-			if client.ConfigBody != "" {
-				path := fmt.Sprintf("vpn-%d-%s", sub.ID, client.ConfigName)
-				if err := os.WriteFile(path, []byte(client.ConfigBody), 0o600); err != nil {
-					return err
-				}
-				fmt.Printf("# config written to %s\n", path)
+			if client.ConfigBody == "" {
+				return nil
 			}
+			if out := cmd.String("out"); out != "" {
+				if err := os.WriteFile(out, []byte(client.ConfigBody), 0o600); err != nil {
+					return fmt.Errorf("write client config: %w", err)
+				}
+				fmt.Printf("# config written to %s\n", out)
+				return nil
+			}
+			fmt.Printf("# config %s\n%s\n", client.ConfigName, client.ConfigBody)
 			return nil
 		})
 	},

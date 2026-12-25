@@ -57,15 +57,6 @@ func defaultIntervals() intervals {
 	}
 }
 
-// nodeHeartbeat расширяет контрактный heartbeat полями, которые панель пока
-// игнорирует: версия и состояния уже в нём, аптайм и статус узла нужны для
-// диагностики и не ломают разбор (encoding/json пропускает лишние поля).
-type nodeHeartbeat struct {
-	nodeapi.Heartbeat
-	Uptime int64  `json:"uptime"`
-	Status string `json:"status"`
-}
-
 type nodeAgent struct {
 	opts       Options
 	logger     *slog.Logger
@@ -246,16 +237,15 @@ func (a *nodeAgent) collectUsage(ctx context.Context) error {
 
 func (a *nodeAgent) sendHeartbeat(ctx context.Context) error {
 	states := a.supervisor.states()
-	beat := nodeHeartbeat{
-		Heartbeat: nodeapi.Heartbeat{Version: setting.Version, Endpoints: states},
-		Uptime:    int64(time.Since(a.startedAt).Seconds()),
-		Status:    nodeStatus(states),
-	}
+	// Тело — ровно контрактный тип: панель разбирает JSON строго и на любом
+	// лишнем поле отвечает 400, то есть heartbeat не доходит вообще.
+	beat := nodeapi.Heartbeat{Version: setting.Version, Endpoints: states}
 	if err := a.client.SendHeartbeat(ctx, beat); err != nil {
 		return fmt.Errorf("отправить heartbeat: %w", err)
 	}
 	a.logger.Info("heartbeat отправлен",
-		"status", beat.Status, "version", beat.Version, "uptime_s", beat.Uptime,
+		"status", nodeStatus(states), "version", beat.Version,
+		"uptime_s", int64(time.Since(a.startedAt).Seconds()),
 		"endpoints", len(states), "pending_usage", a.spool.pending())
 	return nil
 }

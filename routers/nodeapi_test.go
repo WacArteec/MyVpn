@@ -158,6 +158,10 @@ func TestNodeAPI(t *testing.T) {
 	require.NoError(t, err, "подписка не прочиталась")
 	assert.Equal(t, int64(123), gotSub.BytesUp)
 	assert.Equal(t, int64(456), gotSub.BytesDown)
+	// Пришедший трафик означает активность: от этой отметки считается «онлайн»
+	// на странице устройств и в боте.
+	assert.Equal(t, fixtureSampleAt, gotSub.LastSeenUnix,
+		"трафик обязан обновлять время последней активности")
 	hours, err := usage.Hours(fixture.ctx, fixture.sub.ID, 0)
 	require.NoError(t, err, "часовые корзины не прочитались")
 	require.Len(t, hours, 1)
