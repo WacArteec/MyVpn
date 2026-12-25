@@ -229,14 +229,26 @@ func (c *statsCollector) olcrtcSamples(endpoint endpointSnapshot, stats olcrtcSt
 }
 
 // hysteriaSamples превращает ответ с clear=1 в готовые дельты по токенам.
+// Движок приводит имя пользователя (auth.userpass) к нижнему регистру, поэтому
+// ключи счётчиков не совпадают с токеном подписки по регистру: сопоставляем без
+// учёта регистра, а наружу отдаём токен в том виде, в котором он лежит в
+// подписке — панель ищет подписку по нему.
 func hysteriaSamples(cfg nodeapi.EndpointConfig, stats hysteriaStats, at int64) []nodeapi.Sample {
 	tokens := make(map[string]string, len(cfg.Credentials))
 	for _, credential := range cfg.Credentials {
-		tokens[credential.Token] = credential.Token
+		key := strings.ToLower(credential.Token)
+		if _, dup := tokens[key]; dup {
+			// Токены, различающиеся только регистром, в счётчиках движка
+			// неразличимы — трафик наугад не приписываем.
+			tokens[key] = ""
+			continue
+		}
+		tokens[key] = credential.Token
 	}
 	samples := make([]nodeapi.Sample, 0, len(stats))
 	for token, pair := range stats {
-		if _, ok := tokens[token]; !ok {
+		canonical := tokens[strings.ToLower(token)]
+		if canonical == "" {
 			continue
 		}
 		if pair.Tx == 0 && pair.Rx == 0 {
@@ -244,7 +256,7 @@ func hysteriaSamples(cfg nodeapi.EndpointConfig, stats hysteriaStats, at int64) 
 		}
 		samples = append(samples, nodeapi.Sample{
 			EndpointID: cfg.ID,
-			Token:      token,
+			Token:      canonical,
 			Up:         uint64ToInt64(pair.Tx),
 			Down:       uint64ToInt64(pair.Rx),
 			At:         at,

@@ -124,6 +124,32 @@ func TestHysteriaSamplesFiltersUnknownTokens(t *testing.T) {
 	assert.Equal(t, int64(7), samples[0].At)
 }
 
+func TestHysteriaSamplesCaseInsensitiveToken(t *testing.T) {
+	// Движок отдаёт имя пользователя в нижнем регистре, а токен подписки
+	// хранится в смешанном: трафик должен попасть в счётчик подписки, а
+	// наружу уйти канонический токен (по нему панель ищет подписку).
+	cfg := nodeapi.EndpointConfig{ID: 6, Credentials: []nodeapi.Credential{{Token: "NSR6nCskURYW6HFbjReSrS_9"}}}
+	stats := hysteriaStats{"nsr6ncskuryw6hfbjresrs_9": {Tx: 724, Rx: 20033497}}
+
+	samples := hysteriaSamples(cfg, stats, 9)
+	require.Len(t, samples, 1)
+	assert.Equal(t, "NSR6nCskURYW6HFbjReSrS_9", samples[0].Token)
+	assert.Equal(t, int64(724), samples[0].Up)
+	assert.Equal(t, int64(20033497), samples[0].Down)
+}
+
+func TestHysteriaSamplesAmbiguousCaseIsDropped(t *testing.T) {
+	// Два токена, различающиеся только регистром, в счётчиках движка
+	// неразличимы — такой трафик не приписываем ни одному из них.
+	cfg := nodeapi.EndpointConfig{ID: 7, Credentials: []nodeapi.Credential{
+		{Token: "TokenAbc"},
+		{Token: "tokenabc"},
+	}}
+	stats := hysteriaStats{"tokenabc": {Tx: 1, Rx: 2}}
+
+	assert.Empty(t, hysteriaSamples(cfg, stats, 10))
+}
+
 func TestLinkIsUp(t *testing.T) {
 	tests := []struct {
 		raw  string
