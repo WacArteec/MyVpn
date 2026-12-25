@@ -232,14 +232,6 @@ func (h *Handlers) toggleDevice(w http.ResponseWriter, r *http.Request) {
 		h.handleSubscriptionError(w, r, err)
 		return
 	}
-	updated, err := h.Subs.Get(r.Context(), actor(r), id)
-	if err != nil || updated.Sub.Enabled != enabled {
-		if err == nil {
-			err = fmt.Errorf("device state was not saved")
-		}
-		h.serverError(w, r, "проверить состояние устройства", err)
-		return
-	}
 	h.audit(r.Context(), r, audit.ActionSubToggle, strconv.FormatInt(id, 10), strconv.FormatBool(enabled))
 	redirectTo(w, r, "/devices/"+strconv.FormatInt(id, 10), "Состояние устройства обновлено")
 }
@@ -259,14 +251,6 @@ func (h *Handlers) revokeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.Subs.Revoke(r.Context(), actor(r), id); err != nil {
 		h.handleSubscriptionError(w, r, err)
-		return
-	}
-	updated, err := h.Subs.Get(r.Context(), actor(r), id)
-	if err != nil || updated.Sub.Enabled || updated.Sub.RevokedUnix == 0 {
-		if err == nil {
-			err = fmt.Errorf("device revoke was not saved")
-		}
-		h.serverError(w, r, "проверить отзыв устройства", err)
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionSubRevoke, strconv.FormatInt(id, 10), "")
@@ -290,16 +274,12 @@ func (h *Handlers) deleteDevice(w http.ResponseWriter, r *http.Request) {
 		h.handleSubscriptionError(w, r, err)
 		return
 	}
-	if _, err := h.Subs.Get(r.Context(), actor(r), id); !errors.Is(err, db.ErrNotExist) {
-		if err == nil {
-			err = fmt.Errorf("deleted device is still present")
-		}
-		h.serverError(w, r, "проверить удаление устройства", err)
-		return
-	}
 	h.audit(r.Context(), r, audit.ActionSubDelete, strconv.FormatInt(id, 10), "")
 	redirectTo(w, r, "/devices", "Устройство удалено")
 }
+
+// trafficChartWindow is how far back the per-device chart is drawn.
+const trafficChartWindow = 7 * 24 * time.Hour
 
 type trafficPage struct {
 	web.Base
@@ -335,6 +315,9 @@ func (h *Handlers) traffic(w http.ResponseWriter, r *http.Request) {
 	}
 	devices := make([]trafficDevice, 0, len(views))
 	var totalUp, totalDown, maxHour int64
+	// График рисует последние семь суток: за 30 дней точек было бы больше
+	// семисот на устройство, и страница стала бы тяжёлой.
+	chartFrom := time.Now().Add(-trafficChartWindow).Unix()
 	for _, view := range views {
 		hours, err := usage.Hours(r.Context(), view.Sub.ID, fromUnix)
 		if err != nil {
@@ -349,6 +332,9 @@ func (h *Handlers) traffic(w http.ResponseWriter, r *http.Request) {
 			total := hour.Up + hour.Down
 			item.Up += hour.Up
 			item.Down += hour.Down
+			if hour.HourUnix < chartFrom {
+				continue
+			}
 			item.Hours = append(item.Hours, trafficHour{
 				HourUnix: hour.HourUnix,
 				Up:       hour.Up,

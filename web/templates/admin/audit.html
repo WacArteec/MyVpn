@@ -1,0 +1,6 @@
+{{define "content"}}
+{{template "admin_nav" .}}
+<section class="page-head"><div><h1>Журнал действий</h1><p class="sub">Привилегированные изменения и входы</p></div></section>
+<section class="card">{{if .Items}}<div class="card-body tight"><table class="table"><thead><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>Подробности</th><th>IP</th></tr></thead><tbody>{{range .Items}}<tr><td data-label="Время">{{dateFull .CreatedUnix}}</td><td data-label="Кто">{{default .ActorLogin "система"}}</td><td data-label="Действие"><span class="pill">{{.Action}}</span></td><td data-label="Объект">{{.Target}}</td><td data-label="Подробности">{{.Details}}</td><td data-label="IP" class="mono">{{.IP}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Записей аудита пока нет.</p></div>{{end}}</section>
+{{template "pager" .}}
+{{end}}

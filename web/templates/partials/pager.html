@@ -1,0 +1,18 @@
+{{define "pager"}}
+{{if gt (len .PageLinks) 1}}
+{{$page := .Page}}
+<nav class="pager" aria-label="Страницы">
+  {{if gt $page 1}}<a class="btn ghost sm" href="?page={{sub $page 1}}">Назад</a>{{end}}
+  <span class="pager-list">
+    {{range .PageLinks}}
+      {{if eq . $page}}
+        <span class="pill active" aria-current="page">{{.}}</span>
+      {{else}}
+        <a class="pill" href="?page={{.}}">{{.}}</a>
+      {{end}}
+    {{end}}
+  </span>
+  {{if lt $page (len .PageLinks)}}<a class="btn ghost sm" href="?page={{add $page 1}}">Вперёд</a>{{end}}
+</nav>
+{{end}}
+{{end}}

@@ -1,3 +1,4 @@
+{{define "layout"}}
 <!doctype html>
 <html lang="ru">
 <head>
@@ -6,11 +7,11 @@
   <meta name="color-scheme" content="dark">
   <title>{{.Title}} · cu3rd vpn</title>
   <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">К содержимому</a>
   {{template "topbar" .}}
-  <main class="shell">
+  <main class="shell" id="main">
     {{if .Flash}}<p class="toast" role="status">{{.Flash}}</p>{{end}}
     {{if .Error}}<p class="toast error" role="alert">{{.Error}}</p>{{end}}
     {{template "content" .}}
@@ -19,3 +20,4 @@
   <script src="/static/app.js" defer></script>
 </body>
 </html>
+{{end}}

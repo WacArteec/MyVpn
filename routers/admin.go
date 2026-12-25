@@ -3,7 +3,9 @@ package routers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -17,6 +19,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/kv"
 	"git.cu3rd.ru/cu3rd/vpn/models/node"
 	submodel "git.cu3rd.ru/cu3rd/vpn/models/subscription"
+	"git.cu3rd.ru/cu3rd/vpn/models/telegram"
 	"git.cu3rd.ru/cu3rd/vpn/models/usage"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
@@ -27,43 +30,73 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-const adminPageSize = 20
+const (
+	adminPageSize = 20
+	// adminActionUserDelete is missing from models/audit, which the panel does
+	// not own; the value follows the same "object.verb" shape.
+	adminActionUserDelete = "user.delete"
+	// adminActionSettings records a change of the runtime settings.
+	adminActionSettings = "settings.update"
+	// adminHourCount is the width of the traffic chart on the dashboard.
+	adminHourCount = 24
+)
 
 func init() { RegisterMount(mountAdmin) }
 
 func mountAdmin(h *Handlers, r chi.Router) {
 	r.Get("/admin", h.requireAdmin(h.adminDashboard))
 	r.Get("/admin/users", h.requireAdmin(h.adminUsers))
-	r.Post("/admin/users/{id}/role", h.requireAdmin(h.adminUserRole))
+	r.Post("/admin/users/{id}/role", h.requireSuperadmin(h.adminUserRole))
 	r.Post("/admin/users/{id}/status", h.requireAdmin(h.adminUserStatus))
+	r.Post("/admin/users/{id}/delete", h.requireSuperadmin(h.adminDeleteUser))
 	r.Get("/admin/invites", h.requireAdmin(h.adminInvites))
 	r.Post("/admin/invites", h.requireAdmin(h.adminCreateInvite))
 	r.Post("/admin/invites/{id}/delete", h.requireAdmin(h.adminDeleteInvite))
 	r.Get("/admin/nodes", h.requireAdmin(h.adminNodes))
-	r.Post("/admin/nodes", h.requireAdmin(h.adminCreateNode))
-	r.Post("/admin/nodes/{id}/delete", h.requireAdmin(h.adminDeleteNode))
+	r.Post("/admin/nodes", h.requireSuperadmin(h.adminCreateNode))
+	r.Post("/admin/nodes/{id}/delete", h.requireSuperadmin(h.adminDeleteNode))
 	r.Get("/admin/endpoints", h.requireAdmin(h.adminEndpoints))
 	r.Get("/admin/endpoints/new", h.requireAdmin(h.adminNewEndpoint))
 	r.Post("/admin/endpoints", h.requireAdmin(h.adminCreateEndpoint))
 	r.Get("/admin/endpoints/{id}", h.requireAdmin(h.adminEditEndpoint))
 	r.Post("/admin/endpoints/{id}", h.requireAdmin(h.adminUpdateEndpoint))
 	r.Post("/admin/endpoints/{id}/toggle", h.requireAdmin(h.adminToggleEndpoint))
-	r.Post("/admin/endpoints/{id}/delete", h.requireAdmin(h.adminDeleteEndpoint))
+	r.Post("/admin/endpoints/{id}/delete", h.requireSuperadmin(h.adminDeleteEndpoint))
 	r.Get("/admin/subscriptions", h.requireAdmin(h.adminSubscriptions))
 	r.Post("/admin/subscriptions/{id}/toggle", h.requireAdmin(h.adminToggleSubscription))
 	r.Get("/admin/audit", h.requireAdmin(h.adminAudit))
 	r.Get("/admin/settings", h.requireAdmin(h.adminSettings))
-	r.Post("/admin/settings", h.requireAdmin(h.adminSaveSettings))
+	r.Post("/admin/settings", h.requireSuperadmin(h.adminSaveSettings))
 }
 
 type adminDashboardData struct {
 	web.Base
-	Users     int64
-	Devices   int64
-	Online    int64
-	Traffic   int64
-	Sessions  []adminSessionRow
-	Protocols []adminProtocolRow
+	Users       int64
+	Devices     int64
+	Online      int64
+	TrafficUp   int64
+	TrafficDown int64
+	Sessions    []adminSessionRow
+	Protocols   []adminProtocolRow
+	Nodes       []adminNodeRow
+	Hours       []adminHourRow
+}
+
+// adminHourRow is one hour of the panel-wide traffic chart.
+type adminHourRow struct {
+	HourUnix int64 `xorm:"hour_unix"`
+	Up       int64 `xorm:"up"`
+	Down     int64 `xorm:"down"`
+	Total    int64 `xorm:"-"`
+	Percent  int64 `xorm:"-"`
+}
+
+// adminNodeRow is the traffic split per node.
+type adminNodeRow struct {
+	Name  string
+	Up    int64
+	Down  int64
+	Total int64
 }
 
 type adminSessionRow struct {
@@ -128,11 +161,84 @@ func (h *Handlers) adminDashboard(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, err)
 		return
 	}
+	nodes, err := h.adminNodeRows(ctx, from)
+	if err != nil {
+		h.adminError(w, r, err)
+		return
+	}
+	hours, err := h.adminHourRows(ctx, from, now)
+	if err != nil {
+		h.adminError(w, r, err)
+		return
+	}
 	data := adminDashboardData{
-		Base: h.adminBase(w, r, "Админка"), Users: users, Devices: devices, Online: online,
-		Traffic: up + down, Sessions: rows, Protocols: protocols,
+		Base: h.adminBase(w, r, "Обзор"), Users: users, Devices: devices, Online: online,
+		TrafficUp: up, TrafficDown: down, Sessions: rows, Protocols: protocols,
+		Nodes: nodes, Hours: hours,
 	}
 	h.render(w, r, "admin/dashboard.html", data)
+}
+
+// adminNodeRows splits the traffic of the window per node.
+func (h *Handlers) adminNodeRows(ctx context.Context, from int64) ([]adminNodeRow, error) {
+	nodes, err := node.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes for traffic: %w", err)
+	}
+	rows := make([]adminNodeRow, 0, len(nodes))
+	for _, n := range nodes {
+		row := adminNodeRow{Name: n.Name}
+		items, err := endpoint.ListByNode(ctx, n.ID)
+		if err != nil {
+			return nil, fmt.Errorf("list endpoints of node %d: %w", n.ID, err)
+		}
+		for _, ep := range items {
+			up, down, err := usage.TotalByEndpoint(ctx, ep.ID, from)
+			if err != nil {
+				return nil, fmt.Errorf("sum endpoint %d traffic: %w", ep.ID, err)
+			}
+			row.Up += up
+			row.Down += down
+		}
+		row.Total = row.Up + row.Down
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Total > rows[j].Total })
+	return rows, nil
+}
+
+// adminHourRows fills the last 24 hours, empty hours included, so the chart
+// keeps its shape instead of collapsing to the hours that happen to have data.
+func (h *Handlers) adminHourRows(ctx context.Context, from, now int64) ([]adminHourRow, error) {
+	stored := make([]adminHourRow, 0, adminHourCount)
+	err := db.GetEngine(ctx).Table("usage_hours").
+		Select("hour_unix, SUM(up) AS up, SUM(down) AS down").
+		Where("hour_unix >= ?", from).GroupBy("hour_unix").OrderBy("hour_unix").
+		Find(&stored)
+	if err != nil {
+		return nil, fmt.Errorf("sum hourly traffic: %w", err)
+	}
+	byHour := make(map[int64]adminHourRow, len(stored))
+	var peak int64
+	for _, row := range stored {
+		row.Total = row.Up + row.Down
+		if row.Total > peak {
+			peak = row.Total
+		}
+		byHour[row.HourUnix] = row
+	}
+	first := now - now%nodeHourSeconds - (adminHourCount-1)*nodeHourSeconds
+	rows := make([]adminHourRow, 0, adminHourCount)
+	for hour := first; hour <= now; hour += nodeHourSeconds {
+		row := byHour[hour]
+		row.HourUnix = hour
+		row.Total = row.Up + row.Down
+		if peak > 0 {
+			row.Percent = row.Total * 100 / peak
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
 }
 
 func (h *Handlers) adminSessionRows(ctx context.Context, sessions []*usage.Session) ([]adminSessionRow, error) {
@@ -165,19 +271,28 @@ func (h *Handlers) adminProtocolRows(ctx context.Context, from int64) ([]adminPr
 		return nil, fmt.Errorf("list endpoints for traffic: %w", err)
 	}
 	byProtocol := make(map[string]*adminProtocolRow, len(endpoints))
+	var up, down int64
 	for _, ep := range endpoints {
+		endpointUp, endpointDown, err := usage.TotalByEndpoint(ctx, ep.ID, from)
+		if err != nil {
+			return nil, fmt.Errorf("sum endpoint %d traffic: %w", ep.ID, err)
+		}
+		if endpointUp < 0 || endpointDown < 0 {
+			return nil, fmt.Errorf("endpoint %d has negative traffic totals", ep.ID)
+		}
+		up += endpointUp
+		down += endpointDown
 		row := byProtocol[ep.Protocol]
 		if row == nil {
 			row = &adminProtocolRow{Name: ep.Protocol}
 			byProtocol[ep.Protocol] = row
 		}
-		up, down, err := usage.TotalByEndpoint(ctx, ep.ID, from)
-		if err != nil {
-			return nil, fmt.Errorf("sum endpoint %d traffic: %w", ep.ID, err)
-		}
-		row.Up += up
-		row.Down += down
-		row.Total += up + down
+		row.Up += endpointUp
+		row.Down += endpointDown
+		row.Total += endpointUp + endpointDown
+	}
+	if up < 0 || down < 0 {
+		return nil, fmt.Errorf("usage totals cannot be negative")
 	}
 	rows := make([]adminProtocolRow, 0, len(byProtocol))
 	for _, row := range byProtocol {
@@ -187,9 +302,15 @@ func (h *Handlers) adminProtocolRows(ctx context.Context, from int64) ([]adminPr
 	return rows, nil
 }
 
+type adminUserRow struct {
+	User       *user.User
+	CanPromote bool
+	CanDisable bool
+}
+
 type adminUsersData struct {
 	web.Base
-	Users    []*user.User
+	Users    []adminUserRow
 	Query    string
 	Filtered int
 }
@@ -211,8 +332,24 @@ func (h *Handlers) adminUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		users = filtered
 	}
-	data := adminUsersData{Base: h.adminBase(w, r, "Пользователи"), Users: users, Query: query, Filtered: len(users)}
+	data := adminUsersData{
+		Base: h.adminBase(w, r, "Пользователи"), Query: query, Filtered: len(users),
+		Users: adminUserRows(users, actor(r)),
+	}
 	h.render(w, r, "admin/users.html", data)
+}
+
+// adminUserRows pre-computes role-sensitive actions for the template.
+func adminUserRows(users []*user.User, current *user.User) []adminUserRow {
+	rows := make([]adminUserRow, 0, len(users))
+	for _, candidate := range users {
+		rows = append(rows, adminUserRow{
+			User:       candidate,
+			CanPromote: current != nil && current.IsSuperadmin() && !candidate.IsSuperadmin(),
+			CanDisable: !candidate.IsSuperadmin() && (current != nil && current.IsSuperadmin() || !candidate.IsAdmin()),
+		})
+	}
+	return rows
 }
 
 func adminListUsers(ctx context.Context) ([]*user.User, error) {
@@ -233,6 +370,11 @@ func (h *Handlers) adminUserRole(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
 		return
 	}
+	current := actor(r)
+	if current == nil {
+		h.fail(w, r, http.StatusForbidden, "Пользовательская сессия не найдена")
+		return
+	}
 	target, err := adminUserParam(r)
 	if err != nil {
 		h.fail(w, r, http.StatusBadRequest, "Некорректный пользователь")
@@ -245,6 +387,10 @@ func (h *Handlers) adminUserRole(w http.ResponseWriter, r *http.Request) {
 	}
 	if target.IsSuperadmin() {
 		h.fail(w, r, http.StatusForbidden, "Роль superadmin нельзя изменить")
+		return
+	}
+	if role == user.RoleAdmin && !current.IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Повышать до администратора может только superadmin")
 		return
 	}
 	if err := user.SetRole(r.Context(), target.ID, role); err != nil {
@@ -270,11 +416,15 @@ func (h *Handlers) adminUserStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	current := actor(r)
-	if target.IsSuperadmin() {
-		h.fail(w, r, http.StatusForbidden, "Superadmin нельзя заблокировать")
+	if current == nil || !current.IsAdmin() {
+		h.fail(w, r, http.StatusForbidden, "Статус пользователей изменяет администратор")
 		return
 	}
-	if current != nil && target.ID == current.ID {
+	if target.IsSuperadmin() || (target.IsAdmin() && !current.IsSuperadmin()) {
+		h.fail(w, r, http.StatusForbidden, "Статус администратора изменяет только superadmin")
+		return
+	}
+	if target.ID == current.ID {
 		h.fail(w, r, http.StatusForbidden, "Нельзя заблокировать себя")
 		return
 	}
@@ -294,10 +444,52 @@ func adminUserParam(r *http.Request) (*user.User, error) {
 	return user.GetByID(r.Context(), id)
 }
 
+// adminDeleteUser removes an account. The action is irreversible, so it is
+// superadmin only and refused while the account still owns devices: an admin
+// has to clean those up first instead of losing someone else's tunnels.
+func (h *Handlers) adminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	if !h.checkCSRF(w, r) {
+		return
+	}
+	if !actor(r).IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Удалять пользователей может только superadmin")
+		return
+	}
+	target, err := adminUserParam(r)
+	if err != nil {
+		h.fail(w, r, http.StatusBadRequest, "Некорректный пользователь")
+		return
+	}
+	current := actor(r)
+	if target.IsSuperadmin() || (current != nil && target.ID == current.ID) {
+		h.fail(w, r, http.StatusForbidden, "Удалить владельца панели нельзя")
+		return
+	}
+	devices, err := submodel.CountByUser(r.Context(), target.ID)
+	if err != nil {
+		h.adminError(w, r, fmt.Errorf("count devices of user %d: %w", target.ID, err))
+		return
+	}
+	if devices > 0 {
+		h.fail(w, r, http.StatusConflict, "Сначала удалите устройства пользователя")
+		return
+	}
+	if _, err := db.GetEngine(r.Context()).ID(target.ID).Delete(new(user.User)); err != nil {
+		h.adminError(w, r, fmt.Errorf("delete user %d: %w", target.ID, err))
+		return
+	}
+	if err := telegram.Unlink(r.Context(), target.ID); err != nil {
+		slog.WarnContext(r.Context(), "unlink telegram of deleted user", "user", target.ID, "error", err)
+	}
+	h.audit(r.Context(), r, adminActionUserDelete, target.Login, "account removed")
+	redirectTo(w, r, "/admin/users", "Пользователь удалён")
+}
+
 type adminInvitesData struct {
 	web.Base
 	Invites     []*invite.Invite
 	CreatedLink string
+	NowUnix     int64
 }
 
 func (h *Handlers) adminInvites(w http.ResponseWriter, r *http.Request) {
@@ -306,7 +498,18 @@ func (h *Handlers) adminInvites(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, fmt.Errorf("list invites: %w", err))
 		return
 	}
-	data := adminInvitesData{Base: h.adminBase(w, r, "Приглашения"), Invites: items}
+	data := adminInvitesData{Base: h.adminBase(w, r, "Приглашения"), Invites: items, NowUnix: time.Now().Unix()}
+	h.render(w, r, "admin/invites.html", data)
+}
+
+func (h *Handlers) adminInviteFormError(w http.ResponseWriter, r *http.Request, message string) {
+	items, err := adminListInvites(r.Context())
+	if err != nil {
+		h.adminError(w, r, fmt.Errorf("reload invites after validation: %w", err))
+		return
+	}
+	data := adminInvitesData{Base: h.adminBase(w, r, "Приглашения"), Invites: items, NowUnix: time.Now().Unix()}
+	data.Base.Error = message
 	h.render(w, r, "admin/invites.html", data)
 }
 
@@ -328,9 +531,18 @@ func (h *Handlers) adminCreateInvite(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
 		return
 	}
+	current := actor(r)
+	if current == nil || !current.IsAdmin() {
+		h.fail(w, r, http.StatusForbidden, "Создавать приглашения может только администратор")
+		return
+	}
 	role := user.Role(strings.TrimSpace(r.FormValue("role")))
 	if role != user.RoleUser && role != user.RoleAdmin {
-		h.adminFormError(w, r, "admin/invites.html", "Недопустимая роль", adminInvitesData{Base: h.adminBase(w, r, "Приглашения")})
+		h.adminInviteFormError(w, r, "Недопустимая роль")
+		return
+	}
+	if role == user.RoleAdmin && !current.IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Приглашать администраторов может только superadmin")
 		return
 	}
 	hoursRaw := strings.TrimSpace(r.FormValue("hours"))
@@ -338,14 +550,14 @@ func (h *Handlers) adminCreateInvite(w http.ResponseWriter, r *http.Request) {
 	if hoursRaw != "" {
 		parsed, err := strconv.ParseInt(hoursRaw, 10, 64)
 		if err != nil || parsed < 1 || parsed > 8760 {
-			h.adminFormError(w, r, "admin/invites.html", "Срок должен быть от 1 до 8760 часов", adminInvitesData{Base: h.adminBase(w, r, "Приглашения")})
+			h.adminInviteFormError(w, r, "Срок должен быть от 1 до 8760 часов")
 			return
 		}
 		hours = parsed
 	}
 	email := strings.TrimSpace(r.FormValue("email"))
 	if len(email) > 255 {
-		h.adminFormError(w, r, "admin/invites.html", "Email слишком длинный", adminInvitesData{Base: h.adminBase(w, r, "Приглашения")})
+		h.adminInviteFormError(w, r, "Email слишком длинный")
 		return
 	}
 	token, err := crypto.NewToken(24)
@@ -364,7 +576,7 @@ func (h *Handlers) adminCreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionInviteCreate, fmt.Sprintf("invite:%d", inv.ID), "role="+string(role))
-	data := adminInvitesData{Base: h.adminBase(w, r, "Приглашения"), Invites: items, CreatedLink: strings.TrimRight(h.adminBase(w, r, "").AppURL, "/") + "/invite/" + token}
+	data := adminInvitesData{Base: h.adminBase(w, r, "Приглашения"), Invites: items, CreatedLink: strings.TrimRight(h.base(w, r, "", "").AppURL, "/") + "/invite/" + token}
 	h.render(w, r, "admin/invites.html", data)
 }
 
@@ -380,6 +592,17 @@ func (h *Handlers) adminDeleteInvite(w http.ResponseWriter, r *http.Request) {
 	if err := invite.Delete(r.Context(), id); err != nil {
 		h.adminError(w, r, fmt.Errorf("delete invite %d: %w", id, err))
 		return
+	}
+	items, err := adminListInvites(r.Context())
+	if err != nil {
+		h.adminError(w, r, fmt.Errorf("verify invite deletion: %w", err))
+		return
+	}
+	for _, item := range items {
+		if item.ID == id {
+			h.adminError(w, r, fmt.Errorf("invite %d is still present after deletion", id))
+			return
+		}
 	}
 	h.audit(r.Context(), r, audit.ActionInviteDelete, fmt.Sprintf("invite:%d", id), "")
 	redirectTo(w, r, "/admin/invites", "Приглашение удалено")
@@ -407,10 +630,14 @@ func (h *Handlers) adminCreateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" || len([]rune(name)) > 64 {
+	if len([]rune(name)) == 0 || len([]rune(name)) > 64 || hasControl(name) {
 		items, _ := node.List(r.Context())
 		data := adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: items}
 		h.adminFormError(w, r, "admin/nodes.html", "Имя узла должно содержать от 1 до 64 символов", data)
+		return
+	}
+	if !actor(r).IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Создавать узлы может только superadmin")
 		return
 	}
 	token, err := crypto.NewToken(32)
@@ -430,13 +657,17 @@ func (h *Handlers) adminCreateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	h.audit(r.Context(), r, audit.ActionNodeCreate, fmt.Sprintf("node:%d", n.ID), "name="+name)
 	base := h.adminBase(w, r, "Узлы")
-	data := adminNodesData{Base: base, Nodes: items, NodeToken: token, NodeID: n.ID,
-		NodeCommand: "vpn node --panel " + base.AppURL + " --token " + token}
+	data := adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: items, NodeToken: token, NodeID: n.ID,
+		NodeCommand: "VPN_PANEL_URL=" + base.AppURL + " VPN_NODE_TOKEN=" + token + " vpn node"}
 	h.render(w, r, "admin/nodes.html", data)
 }
 
 func (h *Handlers) adminDeleteNode(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
+		return
+	}
+	if !actor(r).IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Удалять узлы может только superadmin")
 		return
 	}
 	id, err := adminPositiveID(chi.URLParam(r, "id"))
@@ -528,11 +759,15 @@ func (h *Handlers) adminEndpointPageData(w http.ResponseWriter, r *http.Request,
 	for _, ep := range endpoints {
 		rows = append(rows, adminEndpointRow{Endpoint: ep, NodeName: names[ep.NodeID]})
 	}
-	return adminEndpointsData{Base: h.adminBase(nil, r, "Точки доступа"), Endpoints: rows, Nodes: nodes, Protocols: protocol.Kinds(), Form: form, Edit: edit}, nil
+	return adminEndpointsData{Base: h.adminBase(w, r, "Точки доступа"), Endpoints: rows, Nodes: nodes, Protocols: protocol.Kinds(), Form: form, Edit: edit}, nil
 }
 
 func (h *Handlers) adminCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
+		return
+	}
+	if !actor(r).IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Создавать точки доступа может только superadmin")
 		return
 	}
 	form, err := adminEndpointFormFromRequest(r, false)
@@ -555,6 +790,10 @@ func (h *Handlers) adminCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handlers) adminUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
+		return
+	}
+	if !actor(r).IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Изменять точки доступа может только superadmin")
 		return
 	}
 	id, err := adminPositiveID(chi.URLParam(r, "id"))
@@ -581,6 +820,14 @@ func (h *Handlers) adminUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, fmt.Errorf("update endpoint %d: %w", id, err))
 		return
 	}
+	updated, err := endpoint.GetByID(r.Context(), id)
+	if err != nil || updated.Name != form.Name || updated.Protocol != form.Protocol || updated.Config != form.Config {
+		if err == nil {
+			err = fmt.Errorf("endpoint %d update was not stored", id)
+		}
+		h.adminError(w, r, err)
+		return
+	}
 	h.audit(r.Context(), r, audit.ActionEndpointUpdate, fmt.Sprintf("endpoint:%d", id), "protocol="+form.Protocol)
 	redirectTo(w, r, "/admin/endpoints", "Точка доступа сохранена")
 }
@@ -604,12 +851,24 @@ func (h *Handlers) adminToggleEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, fmt.Errorf("toggle endpoint %d: %w", id, err))
 		return
 	}
+	updated, err := endpoint.GetByID(r.Context(), id)
+	if err != nil || updated.Enabled != value {
+		if err == nil {
+			err = fmt.Errorf("endpoint %d enabled state was not stored", id)
+		}
+		h.adminError(w, r, err)
+		return
+	}
 	h.audit(r.Context(), r, audit.ActionEndpointToggle, fmt.Sprintf("endpoint:%d", id), "enabled="+strconv.FormatBool(value))
 	redirectTo(w, r, "/admin/endpoints", "Состояние точки доступа изменено")
 }
 
 func (h *Handlers) adminDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
+		return
+	}
+	if !actor(r).IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Удалять точки доступа может только superadmin")
 		return
 	}
 	id, err := adminPositiveID(chi.URLParam(r, "id"))
@@ -619,6 +878,13 @@ func (h *Handlers) adminDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := endpoint.Delete(r.Context(), id); err != nil {
 		h.adminError(w, r, fmt.Errorf("delete endpoint %d: %w", id, err))
+		return
+	}
+	if _, err := endpoint.GetByID(r.Context(), id); !errors.Is(err, db.ErrNotExist) {
+		if err == nil {
+			err = fmt.Errorf("endpoint %d is still present after deletion", id)
+		}
+		h.adminError(w, r, err)
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionEndpointDelete, fmt.Sprintf("endpoint:%d", id), "")
@@ -644,11 +910,14 @@ func validateEndpointForm(r *http.Request, form adminEndpointForm) error {
 	if form.NodeID <= 0 {
 		return fmt.Errorf("выберите узел")
 	}
-	if form.Name == "" || len([]rune(form.Name)) > 64 {
-		return fmt.Errorf("имя должно содержать от 1 до 64 символов")
+	if form.Name == "" || len([]rune(form.Name)) > 64 || hasControl(form.Name) {
+		return fmt.Errorf("имя должно содержать от 1 до 64 символов без управляющих символов")
 	}
 	if len(form.Config) == 0 || len(form.Config) > 65536 {
 		return fmt.Errorf("JSON-конфигурация должна содержать от 1 до 65536 байт")
+	}
+	if !json.Valid([]byte(form.Config)) {
+		return fmt.Errorf("конфигурация должна быть корректным JSON-объектом")
 	}
 	driver, err := protocol.Get(form.Protocol)
 	if err != nil {
@@ -720,11 +989,29 @@ func (h *Handlers) adminToggleSubscription(w http.ResponseWriter, r *http.Reques
 		h.fail(w, r, http.StatusBadRequest, "Недопустимое состояние")
 		return
 	}
-	if err := submodel.SetEnabled(r.Context(), id, state == "on"); err != nil {
+	enabled := state == "on"
+	target, err := submodel.GetByID(r.Context(), id)
+	if err != nil {
+		h.adminError(w, r, fmt.Errorf("load subscription %d: %w", id, err))
+		return
+	}
+	if enabled && target.RevokedUnix != 0 {
+		h.fail(w, r, http.StatusConflict, "Отозванное устройство нельзя включить")
+		return
+	}
+	if err := submodel.SetEnabled(r.Context(), id, enabled); err != nil {
 		h.adminError(w, r, fmt.Errorf("toggle subscription %d: %w", id, err))
 		return
 	}
-	h.audit(r.Context(), r, audit.ActionSubToggle, fmt.Sprintf("subscription:%d", id), "enabled="+strconv.FormatBool(state == "on"))
+	updated, err := submodel.GetByID(r.Context(), id)
+	if err != nil || updated.Enabled != enabled {
+		if err == nil {
+			err = fmt.Errorf("subscription %d state was not stored", id)
+		}
+		h.adminError(w, r, err)
+		return
+	}
+	h.audit(r.Context(), r, audit.ActionSubToggle, fmt.Sprintf("subscription:%d", id), "enabled="+strconv.FormatBool(enabled))
 	redirectTo(w, r, "/admin/subscriptions", "Состояние устройства изменено")
 }
 
@@ -778,10 +1065,18 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
 		return
 	}
+	current := actor(r)
+	if current == nil || !current.IsSuperadmin() {
+		h.fail(w, r, http.StatusForbidden, "Изменять настройки может только superadmin")
+		return
+	}
 	panelTitle := strings.TrimSpace(r.FormValue("panel_title"))
 	if len([]rune(panelTitle)) > 128 {
 		h.adminSettingsFormError(w, r, "Название панели слишком длинное")
 		return
+	}
+	if panelTitle == "" {
+		panelTitle = "cu3rd vpn"
 	}
 	botName := strings.TrimSpace(r.FormValue("telegram_bot_name"))
 	if len([]rune(botName)) > 64 {
@@ -799,11 +1094,9 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	values := map[string]string{
-		kv.KeyPanelTitle:      panelTitle,
-		kv.KeyTelegramBotName: botName,
-	}
-	if r.FormValue("registration_open") == "on" {
-		values[kv.KeyRegistrationOpen] = "true"
+		kv.KeyPanelTitle:       panelTitle,
+		kv.KeyTelegramBotName:  botName,
+		kv.KeyRegistrationOpen: strconv.FormatBool(r.FormValue("registration_open") == "on"),
 	}
 	if maxSubs != "" {
 		values[kv.KeyMaxSubsPerUser] = maxSubs
@@ -817,12 +1110,15 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	token := strings.TrimSpace(r.FormValue("telegram_bot_token"))
-	if err := saveAdminSetting(r.Context(), kv.KeyTelegramBotToken, token); err != nil {
-		h.adminError(w, r, fmt.Errorf("save telegram bot token: %w", err))
-		return
+	// Пустое поле означает «не менять»: иначе сохранение формы стирало бы
+	// токен, который оператор не видит.
+	if token := strings.TrimSpace(r.FormValue("telegram_bot_token")); token != "" {
+		if err := saveAdminSetting(r.Context(), kv.KeyTelegramBotToken, token); err != nil {
+			h.adminError(w, r, fmt.Errorf("save telegram bot token: %w", err))
+			return
+		}
 	}
-	h.audit(r.Context(), r, "settings.update", "settings", "runtime settings updated")
+	h.audit(r.Context(), r, adminActionSettings, "settings", "runtime settings updated")
 	redirectTo(w, r, "/admin/settings", "Настройки сохранены")
 }
 
@@ -864,19 +1160,36 @@ func parseDisplaySettingInt(raw string, fallback int64) int64 {
 	return value
 }
 
-func (h *Handlers) adminBase(w http.ResponseWriter, r *http.Request, _ string) web.Base {
-	base := h.base(w, r, kv.Get(r.Context(), kv.KeyPanelTitle, "cu3rd vpn"), "admin")
-	return base
+// requireSuperadmin narrows a route to the owner account: appointing roles and
+// deleting things are the two actions nobody else may perform.
+func (h *Handlers) requireSuperadmin(next http.HandlerFunc) http.HandlerFunc {
+	return h.requireUser(func(w http.ResponseWriter, r *http.Request) {
+		if u := actor(r); u == nil || !u.IsAdmin() {
+			h.fail(w, r, http.StatusForbidden, "Раздел доступен только администраторам")
+			return
+		}
+		if u := actor(r); !u.IsSuperadmin() {
+			h.fail(w, r, http.StatusForbidden, "Действие доступно только владельцу панели")
+			return
+		}
+		next(w, r)
+	})
 }
 
+// adminBase builds the page data of an admin screen. The section name is the
+// page title, which the admin tab strip uses to mark the current tab.
+func (h *Handlers) adminBase(w http.ResponseWriter, r *http.Request, section string) web.Base {
+	return h.base(w, r, section, "admin")
+}
+
+// adminError hides the details from the operator but keeps them in the log.
 func (h *Handlers) adminError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.ErrorContext(r.Context(), "admin request", "path", r.URL.Path, "error", err)
 	h.fail(w, r, http.StatusInternalServerError, "Не удалось загрузить раздел")
 }
 
+// adminFormError re-renders a form page with the message in the error banner.
 func (h *Handlers) adminFormError(w http.ResponseWriter, r *http.Request, page, message string, data any) {
-	if base, ok := data.(interface{ setAdminError(string) }); ok {
-		base.setAdminError(message)
-	}
 	switch value := data.(type) {
 	case adminInvitesData:
 		value.Base.Error = message
