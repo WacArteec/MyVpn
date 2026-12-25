@@ -610,10 +610,39 @@ func (h *Handlers) adminDeleteInvite(w http.ResponseWriter, r *http.Request) {
 
 type adminNodesData struct {
 	web.Base
-	Nodes       []*node.Node
+	Nodes       []adminNodeListRow
 	NodeToken   string
 	NodeID      int64
 	NodeCommand string
+}
+
+// adminNodeListRow — узел для таблицы: версия здесь тег образа (40 hex), целиком
+// она рвёт строку на телефоне, поэтому показываем первые символы.
+type adminNodeListRow struct {
+	ID           int64
+	Name         string
+	Version      string
+	Status       string
+	LastError    string
+	LastSeenUnix int64
+}
+
+// nodeVersionShown — сколько символов тега образа видно в списке узлов.
+const nodeVersionShown = 12
+
+func newNodeRows(items []*node.Node) []adminNodeListRow {
+	rows := make([]adminNodeListRow, 0, len(items))
+	for _, n := range items {
+		version := n.Version
+		if len(version) > nodeVersionShown {
+			version = version[:nodeVersionShown]
+		}
+		rows = append(rows, adminNodeListRow{
+			ID: n.ID, Name: n.Name, Version: version, Status: n.Status,
+			LastError: n.LastError, LastSeenUnix: n.LastSeenUnix,
+		})
+	}
+	return rows
 }
 
 func (h *Handlers) adminNodes(w http.ResponseWriter, r *http.Request) {
@@ -622,7 +651,7 @@ func (h *Handlers) adminNodes(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, fmt.Errorf("list nodes: %w", err))
 		return
 	}
-	h.render(w, r, "admin/nodes.html", adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: items})
+	h.render(w, r, "admin/nodes.html", adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: newNodeRows(items)})
 }
 
 func (h *Handlers) adminCreateNode(w http.ResponseWriter, r *http.Request) {
@@ -632,7 +661,7 @@ func (h *Handlers) adminCreateNode(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.FormValue("name"))
 	if len([]rune(name)) == 0 || len([]rune(name)) > 64 || hasControl(name) {
 		items, _ := node.List(r.Context())
-		data := adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: items}
+		data := adminNodesData{Base: h.adminBase(w, r, "Узлы"), Nodes: newNodeRows(items)}
 		h.adminFormError(w, r, "admin/nodes.html", "Имя узла должно содержать от 1 до 64 символов", data)
 		return
 	}
@@ -658,7 +687,7 @@ func (h *Handlers) adminCreateNode(w http.ResponseWriter, r *http.Request) {
 	h.audit(r.Context(), r, audit.ActionNodeCreate, fmt.Sprintf("node:%d", n.ID), "name="+name)
 	base := h.adminBase(w, r, "Узлы")
 	data := adminNodesData{
-		Base: h.adminBase(w, r, "Узлы"), Nodes: items, NodeToken: token, NodeID: n.ID,
+		Base: h.adminBase(w, r, "Узлы"), Nodes: newNodeRows(items), NodeToken: token, NodeID: n.ID,
 		NodeCommand: "VPN_PANEL_URL=" + base.AppURL + " VPN_NODE_TOKEN=" + token + " vpn node",
 	}
 	h.render(w, r, "admin/nodes.html", data)

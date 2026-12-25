@@ -30,7 +30,7 @@ const (
 	nodeAPIPrefix       = "/api/node"
 	nodeBodyLimit       = 1 << 20 // 1 МиБ на запрос
 	nodeMaxSamples      = 2000
-	nodeMaxVersion      = 32
+	nodeMaxVersion      = 64 // тег образа: sha256 hex
 	nodeMaxLastError    = 512
 	nodeMaxCounterDelta = int64(1 << 60)
 	nodeHourSeconds     = int64(3600)

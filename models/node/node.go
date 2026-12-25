@@ -20,10 +20,12 @@ const (
 
 // Node is a data-plane host: it runs the protocol engines and reports usage.
 type Node struct {
-	ID           int64  `xorm:"pk autoincr"`
-	Name         string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
-	TokenHash    string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
-	Version      string `xorm:"VARCHAR(32)"`
+	ID        int64  `xorm:"pk autoincr"`
+	Name      string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
+	TokenHash string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
+	// Version — тег опубликованного образа (sha256, 40 hex), а не короткая
+	// semver-строка: 32 символа обрезали его и ломали heartbeat.
+	Version      string `xorm:"VARCHAR(64)"`
 	Status       string `xorm:"VARCHAR(16) NOT NULL DEFAULT 'offline'"`
 	LastError    string `xorm:"TEXT"`
 	LastSeenUnix int64  `xorm:"NOT NULL DEFAULT 0"`

@@ -269,6 +269,23 @@ func TestNodeAPIHeartbeat(t *testing.T) {
 	}
 }
 
+// Тег образа — это sha256 в hex, 40 символов. Пока лимит был 32, панель
+// отвечала 400 на каждый heartbeat и узел навсегда оставался офлайн.
+func TestNodeAPIHeartbeatAcceptsImageTagAsVersion(t *testing.T) {
+	fixture := newNodeFixture(t)
+	tag := "2173e9eba0350c01ce2e1551db770b6c6257b631"
+	require.Len(t, tag, 40)
+
+	response := fixture.postJSON(t, nodeapi.PathHeartbeat,
+		nodeapi.Heartbeat{Version: tag, Endpoints: []nodeapi.EndpointState{{ID: 1, State: nodeapi.StateRunning}}})
+	require.Equal(t, http.StatusNoContent, response.Code, "тело = %s", response.Body.String())
+
+	stored, err := node.GetByID(fixture.ctx, fixture.node.ID)
+	require.NoError(t, err, "узел не прочитался")
+	assert.Equal(t, tag, stored.Version, "версия не должна обрезаться")
+	assert.Equal(t, string(node.StatusOnline), stored.Status)
+}
+
 func TestNodeAPIHeartbeatBadBody(t *testing.T) {
 	fixture := newNodeFixture(t)
 	response := fixture.call(t, http.MethodPost, nodeapi.PathHeartbeat, fixture.nodeToken, []byte("{not json"))
