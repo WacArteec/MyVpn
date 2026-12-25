@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -252,6 +253,51 @@ func TestSupervisorRejectsUnsafeConfigName(t *testing.T) {
 	require.Len(t, states, 1)
 	assert.Equal(t, nodeapi.StateError, states[0].State)
 	assert.Contains(t, states[0].Error, "недопустимое имя файла конфигурации")
+}
+
+// hysteria с пустым auth.userpass падает с кодом 1 сразу после exec: без гейта
+// супервизор крутил бы backoff-цикл вечно, а каждый цикл опроса панели заново
+// сбрасывал бы счётчик попыток. Движок не запускается, лог пишется один раз, и
+// старт происходит, как только появляется подписка.
+func TestSupervisorWaitsForCredentials(t *testing.T) {
+	markers := newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeLoopEngine(t, filepath.Join(enginesDir, "hysteria"))
+	logs := &logRecords{}
+
+	sup := newSupervisor(stateDir, enginesDir, slog.New(logs))
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	empty := nodeapi.EndpointConfig{
+		ID:         11,
+		Name:       "hy",
+		Engine:     "hysteria",
+		ConfigName: "hysteria.yaml",
+		ConfigBody: "auth:\n    type: userpass\n    userpass: {}\n",
+		StatsAddr:  "127.0.0.1:1",
+	}
+	sup.applyConfig(configOf(empty))
+
+	require.Len(t, sup.states(), 1)
+	assert.Equal(t, nodeapi.StateStopped, sup.states()[0].State)
+	assert.Equal(t, 0, markers.count("start"), "движок без подписок запускать нельзя")
+	assert.Equal(t, 1, logs.count("нет подписок, движок не запущен"))
+
+	// Повторный опрос панели и явная попытка старта не спамят логом.
+	sup.applyConfig(configOf(empty))
+	sup.startEndpoint(sup.endpoints[11])
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, 1, logs.count("нет подписок, движок не запущен"))
+	assert.Equal(t, 0, markers.count("start"))
+
+	// Подписка появилась: тело конфигурации изменилось, движок стартует.
+	withSub := empty
+	withSub.ConfigBody = "auth:\n    type: userpass\n    userpass:\n        tok: s3cr3t\n"
+	withSub.Credentials = []nodeapi.Credential{{Token: "tok", KeyID: "k", Secret: "s3cr3t"}}
+	sup.applyConfig(configOf(withSub))
+
+	markers.wait("start", 1)
+	assert.Equal(t, nodeapi.StateRunning, sup.states()[0].State)
 }
 
 func readPID(t *testing.T, dir string) int {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -100,3 +101,34 @@ func (l *stuckLogger) Warn(msg string, args ...any) {
 }
 
 func (l *stuckLogger) setLink(int64, bool) {}
+
+// logRecords запоминает тексты записей: тесты проверяют не только состояние
+// движка, но и то, что агент сказал про него в лог — ровно один раз.
+type logRecords struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (r *logRecords) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *logRecords) Handle(_ context.Context, record slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.msgs = append(r.msgs, record.Message)
+	return nil
+}
+
+func (r *logRecords) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *logRecords) WithGroup(string) slog.Handler      { return r }
+
+func (r *logRecords) count(sub string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	total := 0
+	for _, msg := range r.msgs {
+		if strings.Contains(msg, sub) {
+			total++
+		}
+	}
+	return total
+}

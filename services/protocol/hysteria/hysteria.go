@@ -8,6 +8,8 @@
 package hysteria
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -198,10 +200,7 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 	if statsAddr == "" {
 		statsAddr = nodeapi.StatsAddrPlaceholder
 	}
-	statsToken, err := crypto.NewToken(24)
-	if err != nil {
-		return protocol.ServerSpec{}, err
-	}
+	statsToken := statsSecret(ep)
 	server := serverConfig{
 		Listen: c.Listen,
 		Auth:   authConfig{Type: "userpass", Userpass: users},
@@ -239,6 +238,19 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 		StatsToken: statsToken,
 		TLSNames:   certNames(c, server.TLS != nil),
 	}, nil
+}
+
+// statsSecret выводит секрет счётчиков hysteria из самой конфигурации
+// endpoint'а. Панель рендерит конфигурацию на каждый опрос агента (раз в 15
+// секунд), поэтому случайный секрет менял бы тело конфигурации каждый цикл:
+// агент видел бы «новый конфиг» и перезапускал движок, рвя установленные
+// туннели. Значение остаётся секретом для посторонних процессов на узле: оно
+// считается из тела конфигурации (в нём obfs-пароль и адрес) и id endpoint'а,
+// а на диск попадает только вместе с конфигом, доступным лишь агенту.
+func statsSecret(ep protocol.Endpoint) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("hysteria-traffic-stats\x00%d\x00%s\x00%s",
+		ep.ID, ep.Name, ep.Config)))
+	return hex.EncodeToString(sum[:16])
 }
 
 // certNames lists the names the node's self-signed certificate must carry: the

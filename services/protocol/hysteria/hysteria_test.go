@@ -136,6 +136,39 @@ func TestServerSelfSignedUsesTLSFiles(t *testing.T) {
 	}
 }
 
+// Панель рендерит конфигурацию на каждый опрос агента: и тело, и секрет
+// счётчиков обязаны быть одинаковыми от рендера к рендеру. Иначе агент видит
+// «новый конфиг» и перезапускает движок каждые 15 секунд, рвя туннели.
+func TestServerRenderIsStable(t *testing.T) {
+	creds := []protocol.Credential{{Token: "tok_abc", Secret: "s3cr3t", Label: "device"}}
+	first, err := Driver{}.Server(endpoint(t, selfSignedConfig), creds, protocol.ServerOptions{})
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	second, err := Driver{}.Server(endpoint(t, selfSignedConfig), creds, protocol.ServerOptions{})
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	if first.ConfigBody != second.ConfigBody {
+		t.Fatalf("конфигурация меняется между рендерами:\n%s\n---\n%s", first.ConfigBody, second.ConfigBody)
+	}
+	if first.StatsToken == "" || first.StatsToken != second.StatsToken {
+		t.Fatalf("секрет счётчиков нестабилен: %q vs %q", first.StatsToken, second.StatsToken)
+	}
+	if !strings.Contains(first.ConfigBody, "secret: "+first.StatsToken) {
+		t.Fatalf("секрет из спеки не совпадает с trafficStats в теле:\n%s", first.ConfigBody)
+	}
+	other, err := Driver{}.Server(protocol.Endpoint{
+		ID: 2, Name: "second", Protocol: Kind, Config: json.RawMessage(selfSignedConfig),
+	}, creds, protocol.ServerOptions{})
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	if other.StatsToken == first.StatsToken {
+		t.Fatal("у разных endpoint'ов должен быть разный секрет счётчиков")
+	}
+}
+
 // ACME-путь остаётся для endpoint'а с настоящим доменом.
 func TestServerACMEWhenSecure(t *testing.T) {
 	spec, err := Driver{}.Server(endpoint(t, acmeEndpoint), nil, protocol.ServerOptions{})

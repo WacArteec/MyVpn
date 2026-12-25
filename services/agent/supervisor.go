@@ -79,6 +79,10 @@ type managedEndpoint struct {
 	restartCount int
 	restartTimer *time.Timer
 
+	// awaitingCredentials — движок уже признан неспособным стартовать без
+	// единой подписки; лог пишется один раз на переход, а не каждый цикл
+	// опроса панели (иначе это тот же спам, что и backoff-цикл).
+	awaitingCredentials bool
 	// statsAddr is the loopback address this node gave the engine's counters
 	// listener. Chosen once and reused, so a restarted engine comes back on the
 	// same port and the collector keeps polling the same place.
@@ -298,6 +302,15 @@ func engineReloadsKeys(engine string) bool {
 	return engine == "olcrtc"
 }
 
+// engineNeedsCredentials сообщает, проверяет ли движок набор креденшелов на
+// старте. hysteria с auth.type: userpass валидирует конфигурацию и падает с
+// кодом 1 на пустой карте userpass; olcrtc стартует и без ключей (у него
+// keys_file, который перечитывается по SIGHUP), поэтому его этот гейт не
+// касается.
+func engineNeedsCredentials(engine string) bool {
+	return engine == "hysteria"
+}
+
 func (s *supervisor) startEndpoint(endpoint *managedEndpoint) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -308,6 +321,26 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 	if endpoint.cmd != nil || endpoint.stopping {
 		return
 	}
+
+	// Движок, который проверяет креденшелы на старте (hysteria с
+	// auth.type: userpass), с пустым набором падает с кодом 1 сразу после
+	// exec. Супервизор видел бы это как обычное падение и крутил backoff, а
+	// каждый цикл опроса панели заново сбрасывал бы счётчик — то есть вечный
+	// цикл рестартов без единой полезной секунды. Ждём появления подписки:
+	// её приход меняет тело конфигурации, и applyEndpoint сам позовёт старт.
+	if engineNeedsCredentials(endpoint.cfg.Engine) && len(endpoint.cfg.Credentials) == 0 {
+		endpoint.state = nodeapi.StateStopped
+		endpoint.err = ""
+		endpoint.link = false
+		endpoint.restartCount = 0
+		if !endpoint.awaitingCredentials {
+			endpoint.awaitingCredentials = true
+			s.logger.Info(fmt.Sprintf("endpoint %d: нет подписок, движок не запущен", endpoint.cfg.ID),
+				"endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine)
+		}
+		return
+	}
+	endpoint.awaitingCredentials = false
 
 	enginePath, err := s.enginePath(endpoint.cfg.Engine)
 	if err != nil {
