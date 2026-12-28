@@ -1,7 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -80,6 +83,65 @@ while :; do sleep 0.05; done
 func writeCrashEngine(t *testing.T, path string) {
 	t.Helper()
 	writeScript(t, path, "#!/bin/sh\nprintf 'start\\n' >> \"$ENGINE_MARKER_DIR/start\"\nexit 3\n")
+}
+
+// writeCrashEngineWithOutput ставит скрипт, который пишет причину в stderr и
+// падает: так выглядит настоящий движок, которому не удалось открыть сессию.
+func writeCrashEngineWithOutput(t *testing.T, path, output string) {
+	t.Helper()
+	writeScript(t, path, fmt.Sprintf(
+		"#!/bin/sh\nprintf 'start\\n' >> \"$ENGINE_MARKER_DIR/start\"\nprintf '%s\\n' >&2\nexit 1\n", output))
+}
+
+// lockedBuffer — потокобезопасный приёмник для JSON-логов в тестах.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// recordLogger собирает записи лога, чтобы проверить поля WARN-строки.
+func recordLogger() (*slog.Logger, *lockedBuffer) {
+	buf := new(lockedBuffer)
+	return slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})), buf
+}
+
+// parseLogRecords разбирает JSON-лог в записи по полям.
+func parseLogRecords(t *testing.T, buf *lockedBuffer) []map[string]any {
+	t.Helper()
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		record := map[string]any{}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("разобрать запись лога %q: %v", line, err)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+// findRecord ищет запись по сообщению и endpoint_id.
+func findRecord(records []map[string]any, msg string) map[string]any {
+	for _, record := range records {
+		if record["msg"] == msg {
+			return record
+		}
+	}
+	return nil
 }
 
 func writeScript(t *testing.T, path, body string) {

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 
@@ -58,6 +59,7 @@ func TestBackoffDelay(t *testing.T) {
 		{name: "первый", attempt: 1, base: time.Second, limit: time.Minute, want: time.Second},
 		{name: "третий", attempt: 3, base: time.Second, limit: time.Minute, want: 4 * time.Second},
 		{name: "потолок", attempt: 9, base: time.Second, limit: time.Minute, want: time.Minute},
+		{name: "потолок пять минут", attempt: 40, base: time.Second, limit: 5 * time.Minute, want: 5 * time.Minute},
 		{name: "нулевая попытка", attempt: 0, base: time.Second, limit: time.Minute, want: time.Second},
 		{name: "нулевая база", attempt: 2, base: 0, limit: time.Minute, want: 2 * time.Second},
 		{name: "нулевой лимит", attempt: 4, base: time.Second, limit: 0, want: time.Second},
@@ -155,31 +157,100 @@ func TestSupervisorRestartsOnConfigChange(t *testing.T) {
 	assert.Equal(t, "mode: srv\nextra: true\n", string(body))
 }
 
-func TestSupervisorGivesUpAfterRestartLimit(t *testing.T) {
+// Упавший движок перезапускается бесконечно, пока endpoint включён: VPN-туннель
+// не имеет права сдаться навсегда. Раньше после 10 попыток супервизор замолкал
+// до вмешательства человека — именно так endpoint #1 лежал двое суток.
+func TestSupervisorKeepsRestartingUntilStopped(t *testing.T) {
 	markers := newMarkerDir(t)
 	stateDir, enginesDir := t.TempDir(), t.TempDir()
 	writeCrashEngine(t, filepath.Join(enginesDir, "olcrtc"))
 
 	sup := newSupervisor(stateDir, enginesDir, testLogger())
-	sup.policy = restartPolicy{Attempts: 3, Base: 20 * time.Millisecond, Max: 40 * time.Millisecond, Stable: time.Hour}
+	sup.policy = restartPolicy{Base: 10 * time.Millisecond, Max: 20 * time.Millisecond, Stable: time.Hour}
 	t.Cleanup(func() { sup.stopAll(context.Background()) })
 
 	sup.applyConfig(configOf(olcrtcEndpoint(3, "mode: srv\n")))
 
-	waitFor(t, "переход в error после лимита попыток", func() bool {
-		states := sup.states()
-		return len(states) == 1 && strings.Contains(states[0].Error, "перезапуск прекращён")
-	})
+	waitFor(t, "много перезапусков подряд", func() bool { return markers.count("start") >= 12 })
 
 	states := sup.states()
 	require.Len(t, states, 1)
-	assert.Equal(t, nodeapi.StateError, states[0].State)
+	assert.Equal(t, nodeapi.StateError, states[0].State, "упавший движок виден в heartbeat как error")
 	assert.Contains(t, states[0].Error, "кодом 3")
 
-	starts := markers.count("start")
-	assert.Positive(t, starts)
+	// Пока endpoint включён, попытки продолжаются — счётчик растёт, состояние
+	// остаётся error.
+	before := markers.count("start")
+	waitFor(t, "перезапуски после потолка попыток", func() bool { return markers.count("start") > before })
+	assert.NotContains(t, sup.states()[0].Error, "прекращён")
+
+	// Выключили endpoint в панели — попытки прекращаются.
+	sup.applyConfig(nodeapi.Config{})
+	stopped := markers.count("start")
 	time.Sleep(150 * time.Millisecond)
-	assert.Equal(t, starts, markers.count("start"), "после лимита перезапусков быть не должно")
+	assert.Equal(t, stopped, markers.count("start"), "выключенный endpoint не перезапускается")
+}
+
+// Причина смерти движка видна и в логе агента, и в heartbeat: stderr движка —
+// единственное место, где она есть, а engine.log лежит внутри пода.
+func TestSupervisorReportsEngineOutputOnCrash(t *testing.T) {
+	newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeCrashEngineWithOutput(t, filepath.Join(enginesDir, "olcrtc"),
+		"server: failed to create transport: ktalk: service unreachable")
+
+	logger, buf := recordLogger()
+	sup := newSupervisor(stateDir, enginesDir, logger)
+	sup.policy = restartPolicy{Base: time.Hour, Max: time.Hour, Stable: time.Hour}
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	sup.applyConfig(configOf(olcrtcEndpoint(4, "mode: srv\n")))
+
+	waitFor(t, "запись о падении с выводом движка", func() bool {
+		return findRecord(parseLogRecords(t, buf), "движок завершился") != nil
+	})
+
+	record := findRecord(parseLogRecords(t, buf), "движок завершился")
+	require.NotNil(t, record)
+	assert.Contains(t, record["output"], "ktalk: service unreachable", "хвост вывода движка в WARN-строке")
+	assert.Contains(t, record["reason"], "ktalk: service unreachable")
+
+	states := sup.states()
+	require.Len(t, states, 1)
+	assert.Contains(t, states[0].Error, "кодом 1")
+	assert.Contains(t, states[0].Error, "ktalk: service unreachable", "причина видна в heartbeat")
+}
+
+// Панель отвечает 400 на весь heartbeat, если error длиннее 512 символов, и
+// узел навсегда остаётся офлайн. Хвост вывода обязан быть обрезан.
+func TestSupervisorClipsLongEngineOutput(t *testing.T) {
+	newMarkerDir(t)
+	stateDir, enginesDir := t.TempDir(), t.TempDir()
+	writeCrashEngineWithOutput(t, filepath.Join(enginesDir, "olcrtc"), strings.Repeat("шум-", 400))
+
+	sup := newSupervisor(stateDir, enginesDir, testLogger())
+	sup.policy = restartPolicy{Base: time.Hour, Max: time.Hour, Stable: time.Hour}
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+
+	sup.applyConfig(configOf(olcrtcEndpoint(6, "mode: srv\n")))
+
+	waitFor(t, "ошибка после падения", func() bool { return strings.Contains(sup.states()[0].Error, "кодом 1") })
+	errText := sup.states()[0].Error
+	assert.LessOrEqual(t, len(errText), endpointErrorLimit)
+	assert.True(t, utf8.ValidString(errText), "обрезка не должна ломать руны")
+}
+
+func TestEngineTailKeepsLastLines(t *testing.T) {
+	tail := newEngineTail()
+	_, _ = tail.Write([]byte("первая\nвторая\nтретья\n"))
+	assert.Equal(t, "третья", tail.reason())
+	assert.Equal(t, "первая | вторая | третья", tail.tail())
+
+	// Хвост ограничен по объёму: старые строки вытесняются.
+	_, _ = tail.Write([]byte(strings.Repeat("x", engineTailBytes*2) + "\nпоследняя\n"))
+	assert.Equal(t, "последняя", tail.reason())
+	assert.NotContains(t, tail.tail(), "первая", "старый вывод вытесняется из хвоста")
+	assert.LessOrEqual(t, len(tail.tail()), engineTailBytes+engineTailLines*3, "разделители строк не раздувают хвост")
 }
 
 func TestSupervisorKillsEngineThatIgnoresSIGTERM(t *testing.T) {

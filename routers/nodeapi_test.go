@@ -269,6 +269,52 @@ func TestNodeAPIHeartbeat(t *testing.T) {
 	}
 }
 
+func TestNodeAPIHeartbeatStoresEndpointState(t *testing.T) {
+	fixture := newNodeFixture(t)
+	states := []nodeapi.EndpointState{
+		{
+			ID: fixture.endpoint.ID, Engine: "olcrtc", State: nodeapi.StateError,
+			Error: "движок завершился с кодом 1: ktalk: service unreachable",
+		},
+	}
+	response := fixture.postJSON(t, nodeapi.PathHeartbeat, nodeapi.Heartbeat{Version: "v1", Endpoints: states})
+	require.Equal(t, http.StatusNoContent, response.Code, "тело = %s", response.Body.String())
+
+	stored, err := endpoint.GetByID(fixture.ctx, fixture.endpoint.ID)
+	require.NoError(t, err)
+	assert.Equal(t, nodeapi.StateError, stored.State, "состояние движка видно в админке")
+	assert.Contains(t, stored.StateError, "ktalk: service unreachable", "причина отказа видна в админке")
+	assert.NotZero(t, stored.StateUnix, "время наблюдения сохраняется")
+
+	// Движок поднялся — состояние в админке обновляется.
+	states[0] = nodeapi.EndpointState{ID: fixture.endpoint.ID, Engine: "olcrtc", State: nodeapi.StateRunning}
+	response = fixture.postJSON(t, nodeapi.PathHeartbeat, nodeapi.Heartbeat{Version: "v1", Endpoints: states})
+	require.Equal(t, http.StatusNoContent, response.Code)
+
+	stored, err = endpoint.GetByID(fixture.ctx, fixture.endpoint.ID)
+	require.NoError(t, err)
+	assert.Equal(t, nodeapi.StateRunning, stored.State)
+	assert.Empty(t, stored.StateError)
+}
+
+// Токен одного узла не должен рисовать состояние на endpoint'ах другого:
+// иначе упавший чужой движок выглядел бы живым.
+func TestNodeAPIHeartbeatCannotPaintForeignEndpoint(t *testing.T) {
+	fixture := newNodeFixture(t)
+	foreign, _ := newNode(t, fixture.ctx, "foreign-node")
+	foreignEndpoint := newEndpoint(t, fixture.ctx, foreign.ID, "foreign endpoint")
+
+	response := fixture.postJSON(t, nodeapi.PathHeartbeat, nodeapi.Heartbeat{
+		Version:   "v1",
+		Endpoints: []nodeapi.EndpointState{{ID: foreignEndpoint.ID, State: nodeapi.StateRunning}},
+	})
+	require.Equal(t, http.StatusNoContent, response.Code, "тело = %s", response.Body.String())
+
+	stored, err := endpoint.GetByID(fixture.ctx, foreignEndpoint.ID)
+	require.NoError(t, err)
+	assert.Empty(t, stored.State, "чужой endpoint не должен получить состояние")
+}
+
 // Тег образа — это sha256 в hex, 40 символов. Пока лимит был 32, панель
 // отвечала 400 на каждый heartbeat и узел навсегда оставался офлайн.
 func TestNodeAPIHeartbeatAcceptsImageTagAsVersion(t *testing.T) {

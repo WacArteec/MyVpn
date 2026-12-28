@@ -22,6 +22,14 @@ type Endpoint struct {
 	Config      string `xorm:"TEXT"`
 	CreatedUnix int64  `xorm:"NOT NULL DEFAULT 0"`
 	UpdatedUnix int64  `xorm:"NOT NULL DEFAULT 0"`
+	// State — последнее состояние движка, которое прислал узел: running,
+	// stopped или error. Пустое, пока узел ни разу не отчитался.
+	State string `xorm:"VARCHAR(16)"`
+	// StateError — причина отказа, как её сформулировал агент (включая
+	// последнюю строку вывода движка).
+	StateError string `xorm:"TEXT"`
+	// StateUnix — когда это состояние наблюдалось.
+	StateUnix int64 `xorm:"NOT NULL DEFAULT 0"`
 }
 
 func init() { db.RegisterModel(new(Endpoint)) }
@@ -104,8 +112,41 @@ func Update(ctx context.Context, id int64, name, protocol, config string) error 
 
 // SetEnabled turns an endpoint on or off at runtime.
 func SetEnabled(ctx context.Context, id int64, enabled bool) error {
-	_, err := db.GetEngine(ctx).ID(id).Cols("enabled", "updated_unix").
-		Update(&Endpoint{Enabled: enabled, UpdatedUnix: time.Now().Unix()})
+	cols := []string{"enabled", "updated_unix"}
+	endpoint := &Endpoint{Enabled: enabled, UpdatedUnix: time.Now().Unix()}
+	if !enabled {
+		// Выключенный endpoint не запущен, и последнее «running» от агента
+		// через минуту стало бы враньём в админке.
+		cols = append(cols, "state", "state_error", "state_unix")
+		endpoint.State, endpoint.StateError, endpoint.StateUnix = "", "", 0
+	}
+	_, err := db.GetEngine(ctx).ID(id).Cols(cols...).Update(endpoint)
+	return err
+}
+
+// RecordState stores the engine state a node reported for one of its endpoints.
+// The update is scoped to the owning node: a leaked token must not be able to
+// paint another node's endpoints. Unknown ids are ignored, not an error — the
+// panel may have deleted the endpoint while the agent still knew it.
+func RecordState(ctx context.Context, nodeID, id int64, state, message string, at time.Time) error {
+	if nodeID <= 0 || id <= 0 {
+		return fmt.Errorf("node and endpoint are required: %w", db.ErrInvalidArgument)
+	}
+	_, err := db.GetEngine(ctx).Where("id = ? AND node_id = ?", id, nodeID).
+		Cols("state", "state_error", "state_unix").
+		Update(&Endpoint{State: state, StateError: message, StateUnix: at.Unix()})
+	return err
+}
+
+// ForgetState clears the observed state of every endpoint of a node that went
+// offline: a stale "running" from an agent that is gone is worse than nothing.
+func ForgetState(ctx context.Context, nodeID int64) error {
+	if nodeID <= 0 {
+		return fmt.Errorf("node is required: %w", db.ErrInvalidArgument)
+	}
+	_, err := db.GetEngine(ctx).Where("node_id = ?", nodeID).
+		Cols("state", "state_error", "state_unix").
+		Update(&Endpoint{State: "", StateError: "", StateUnix: 0})
 	return err
 }
 

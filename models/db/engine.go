@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"git.cu3rd.ru/cu3rd/vpn/models/migrations"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
 
-	_ "github.com/lib/pq"  // postgres driver
-	_ "modernc.org/sqlite" // pure-Go sqlite driver
+	_ "github.com/jackc/pgx/v5/stdlib" // postgres driver
+	_ "modernc.org/sqlite"             // pure-Go sqlite driver
 	"xorm.io/xorm"
 	"xorm.io/xorm/names"
 )
@@ -37,6 +38,9 @@ func Tables() []any { return tables }
 // NewEngine opens the database configured in setting without migrating it.
 func NewEngine() (*xorm.Engine, error) {
 	driver, dsn := setting.DBType, setting.DBDSN
+	// xorm зовёт драйвер по имени, а не по типу БД: postgres обслуживает pgx,
+	// потому что только он умеет simple protocol (см. simpleProtocolDSN).
+	xormDriver := driver
 	switch driver {
 	case "sqlite":
 		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
@@ -46,10 +50,12 @@ func NewEngine() (*xorm.Engine, error) {
 		}
 		dsn = "file:" + dsn + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 	case "postgres":
+		dsn = simpleProtocolDSN(dsn)
+		xormDriver = "pgx"
 	default:
 		return nil, fmt.Errorf("unsupported database type %q", driver)
 	}
-	engine, err := xorm.NewEngine(driver, dsn)
+	engine, err := xorm.NewEngine(xormDriver, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +64,27 @@ func NewEngine() (*xorm.Engine, error) {
 	}
 	engine.SetMapper(names.GonicMapper{})
 	return engine, nil
+}
+
+// simpleProtocolDSN включает simple protocol для postgres. Панель ходит в БД
+// через pgbouncer в transaction-режиме, где prepared statements не переживают
+// смену бэкенда между запросами: клиент получает
+// `pq: bind message supplies N parameters, but prepared statement "" requires M`
+// (08P01) на произвольной части запросов. Simple protocol не готовит statements
+// вовсе, поэтому от конфигурации пулера это больше не зависит.
+//
+// Правка идемпотентна: если параметр уже пришёл в DSN из секрета платформы,
+// строка не меняется.
+func simpleProtocolDSN(dsn string) string {
+	const param = "default_query_exec_mode=simple_protocol"
+	if strings.Contains(dsn, "default_query_exec_mode=") {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + param
 }
 
 // InitEngine opens the database, runs migrations and installs the global engine.

@@ -214,6 +214,17 @@ func (h *Handlers) nodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 		nodeServerError(w, r, "record node heartbeat", err)
 		return
 	}
+	// Состояние каждого движка сохраняем отдельно: админ должен видеть, какой
+	// endpoint упал и почему, не читая логи пода. Запись ограничена узлом-
+	// владельцем, поэтому чужой токен сюда не попадёт.
+	now := time.Now()
+	for _, state := range beat.Endpoints {
+		err := endpoint.RecordState(ctx, owner.ID, state.ID, state.State, clip(state.Error, nodeMaxLastError), now)
+		if err != nil {
+			nodeServerError(w, r, "record endpoint state", err)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

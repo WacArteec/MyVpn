@@ -21,6 +21,7 @@ var migrations = []migration{
 	{"create vpn tables", v1CreateTables},
 	{"record booked usage samples", v2CreateUsageSamples},
 	{"widen node version", v3WidenNodeVersion},
+	{"record endpoint engine state", v4EndpointState},
 }
 
 // Version stores the current schema version.

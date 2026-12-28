@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 )
@@ -28,6 +30,21 @@ const (
 	killTimeout    = 5 * time.Second
 	keysFileName   = "keys.txt"
 
+	// engineTailBytes — сколько последних байт вывода движка узел держит в
+	// памяти. Сам вывод пишется в engine.log внутри пода, куда админ не
+	// заглянет (distroless), поэтому причину падения надо и в лог агента, и в
+	// heartbeat.
+	engineTailBytes = 8 * 1024
+	// engineTailLines — сколько строк хвоста попадает в WARN-строку.
+	engineTailLines = 8
+	// engineReasonLen — сколько символов хвоста влезает в error endpoint'а.
+	// Панель отклоняет heartbeat целиком, если error длиннее 512 символов,
+	// поэтому ошибка движка обязана оставаться короткой.
+	engineReasonLen = 200
+	// endpointErrorLimit — потолок длины error, который узел отдаёт в
+	// heartbeat: панель валидирует его до записи в БД.
+	endpointErrorLimit = 400
+
 	// backoffJitterShare — доля задержки, добавляемая джиттером, чтобы
 	// несколько узлов не перезапускались синхронно.
 	backoffJitterShare = 0.2
@@ -35,12 +52,16 @@ const (
 
 // restartPolicy описывает политику перезапуска упавшего движка. Поля вынесены
 // в структуру, чтобы тесты не ждали реальные секунды экспоненты.
+//
+// Жёсткого предела попыток нет намеренно: VPN-туннель обязан подниматься сам,
+// когда внешняя причина (сеть, конференция, ключи) исчезнет. Движок, который
+// сдался, — это мёртвый туннель до вмешательства человека.
 type restartPolicy struct {
-	// Attempts — сколько подряд неудачных запусков терпим до состояния error.
-	Attempts int
 	// Base — задержка перед первым перезапуском, дальше удваивается до Max.
 	Base time.Duration
-	Max  time.Duration
+	// Max — потолок задержки: после него движок перезапускается с этой
+	// частотой, пока endpoint включён в панели.
+	Max time.Duration
 	// Stable — сколько движок должен прожить, чтобы счётчик попыток сбросился.
 	Stable time.Duration
 	// Jitter возвращает число в [0,1); им размывается задержка.
@@ -49,11 +70,10 @@ type restartPolicy struct {
 
 func defaultRestartPolicy() restartPolicy {
 	return restartPolicy{
-		Attempts: 10,
-		Base:     time.Second,
-		Max:      time.Minute,
-		Stable:   60 * time.Second,
-		Jitter:   rand.Float64,
+		Base:   time.Second,
+		Max:    5 * time.Minute,
+		Stable: 60 * time.Second,
+		Jitter: rand.Float64,
 	}
 }
 
@@ -372,8 +392,11 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 		return
 	}
 	cmd.Dir = endpoint.dir
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	// Вывод движка уходит и в файл, и в кольцевой хвост: файл внутри пода
+	// недоступен (distroless), а причину падения надо видеть в логе агента.
+	tail := newEngineTail()
+	cmd.Stdout = io.MultiWriter(logFile, tail)
+	cmd.Stderr = io.MultiWriter(logFile, tail)
 	// Своя группа процессов: SIGKILL по группе добивает и потомков движка.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -394,7 +417,7 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 	s.logger.Info("движок запущен", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "pid", cmd.Process.Pid, "generation", endpoint.generation)
 	generation := endpoint.generation
 	done := endpoint.done
-	go s.watchEndpoint(endpoint, cmd, generation, done, logFile)
+	go s.watchEndpoint(endpoint, cmd, generation, done, logFile, tail)
 }
 
 func engineCommand(engine, enginePath, configPath string) (*exec.Cmd, error) {
@@ -408,7 +431,7 @@ func engineCommand(engine, enginePath, configPath string) (*exec.Cmd, error) {
 	}
 }
 
-func (s *supervisor) watchEndpoint(endpoint *managedEndpoint, cmd *exec.Cmd, generation uint64, done chan struct{}, logFile *os.File) {
+func (s *supervisor) watchEndpoint(endpoint *managedEndpoint, cmd *exec.Cmd, generation uint64, done chan struct{}, logFile *os.File, tail *engineTail) {
 	defer close(done)
 	defer func() {
 		if r := recover(); r != nil {
@@ -431,29 +454,67 @@ func (s *supervisor) watchEndpoint(endpoint *managedEndpoint, cmd *exec.Cmd, gen
 		endpoint.err = ""
 		return
 	}
-	if time.Since(endpoint.startedAt) >= s.policy.Stable {
+	s.noteFailureLocked(endpoint)
+	endpoint.state = nodeapi.StateError
+	// Последняя строка вывода движка — единственное место, где видна причина:
+	// сам движок пишет её только в свой stdout/stderr.
+	reason := tail.reason()
+	endpoint.err = engineError(processError(err), reason)
+	s.logger.Warn("движок завершился",
+		"endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine,
+		"code", processError(err), "attempt", endpoint.restartCount,
+		"reason", reason, "output", tail.tail())
+	s.scheduleRestartLocked(endpoint)
+}
+
+// engineError склеивает код выхода с последней строкой вывода движка и держит
+// результат в пределах, которые принимает панель: слишком длинный error
+// заставляет её отвечать 400 на весь heartbeat.
+func engineError(code, reason string) string {
+	if reason == "" {
+		return clipText(code, endpointErrorLimit)
+	}
+	return clipText(code+": "+reason, endpointErrorLimit)
+}
+
+func clipText(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= limit {
+		return text
+	}
+	// Режем по границе руны, иначе в JSON уедет половина символа.
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(text[:cut]) + "…"
+}
+
+// noteFailureLocked считает подряд идущие неудачи и сбрасывает счётчик, только
+// если движок успел прожить Stable. Без проверки на нулевой startedAt (движок
+// ни разу не стартовал) счётчик обнулялся на каждой неудаче и backoff не рос.
+func (s *supervisor) noteFailureLocked(endpoint *managedEndpoint) {
+	if !endpoint.startedAt.IsZero() && time.Since(endpoint.startedAt) >= s.policy.Stable {
 		endpoint.restartCount = 0
 	}
+	endpoint.startedAt = time.Time{}
 	endpoint.restartCount++
-	endpoint.state = nodeapi.StateError
-	endpoint.err = processError(err)
-	s.logger.Warn("движок завершился", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "code", endpoint.err, "attempt", endpoint.restartCount)
-	s.scheduleRestartLocked(endpoint)
 }
 
 func (s *supervisor) scheduleRestartLocked(endpoint *managedEndpoint) {
 	if endpoint.restartTimer != nil || endpoint.stopping || endpoint.cmd != nil {
 		return
 	}
-	if endpoint.restartCount >= s.policy.Attempts {
-		// Дальше перезапускать бессмысленно: панель увидит error с причиной и
-		// пересоздаст endpoint или поправит конфиг.
-		endpoint.err = fmt.Sprintf("перезапуск прекращён после %d попыток: %s", endpoint.restartCount, endpoint.err)
-		endpoint.state = nodeapi.StateError
-		s.logger.Error("движок не поднимается, попытки исчерпаны", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "attempts", endpoint.restartCount, "error", endpoint.err)
-		return
-	}
 	delay := backoffDelay(endpoint.restartCount, s.policy.Base, s.policy.Max, s.policy.Jitter)
+	// Перезапуск — не ошибка: endpoint остаётся в error с причиной, а узел
+	// продолжает попытки с потолком задержки, пока endpoint включён в панели.
+	level := slog.LevelInfo
+	if endpoint.restartCount > 3 {
+		level = slog.LevelWarn
+	}
+	s.logger.Log(context.Background(), level, "перезапуск движка",
+		"endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine,
+		"attempt", endpoint.restartCount, "delay", delay)
 	revision := endpoint.revision
 	endpoint.restartTimer = time.AfterFunc(delay, func() {
 		defer func() {
@@ -467,7 +528,6 @@ func (s *supervisor) scheduleRestartLocked(endpoint *managedEndpoint) {
 		if s.endpoints[endpoint.cfg.ID] != endpoint || endpoint.revision != revision || endpoint.cmd != nil || endpoint.stopping {
 			return
 		}
-		s.logger.Info("перезапуск движка", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "delay", delay)
 		s.startEndpointLocked(endpoint)
 	})
 }
@@ -475,11 +535,8 @@ func (s *supervisor) scheduleRestartLocked(endpoint *managedEndpoint) {
 func (s *supervisor) startFailedLocked(endpoint *managedEndpoint, err error) {
 	endpoint.state = nodeapi.StateError
 	endpoint.link = false
-	endpoint.err = err.Error()
-	if time.Since(endpoint.startedAt) >= s.policy.Stable {
-		endpoint.restartCount = 0
-	}
-	endpoint.restartCount++
+	endpoint.err = clipText(err.Error(), endpointErrorLimit)
+	s.noteFailureLocked(endpoint)
 	s.logger.Warn("не удалось запустить движок", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "attempt", endpoint.restartCount, "error", endpoint.err)
 	s.scheduleRestartLocked(endpoint)
 }
@@ -676,6 +733,59 @@ func (s *supervisor) enginePath(engine string) (string, error) {
 	default:
 		return "", fmt.Errorf("неизвестный движок %s", engine)
 	}
+}
+
+// engineTail — кольцевой буфер последнего вывода движка. Нужен потому, что
+// движок пишет причину смерти только в свой stdout/stderr, а файл engine.log
+// лежит внутри пода (distroless) и админу недоступен.
+type engineTail struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func newEngineTail() *engineTail { return &engineTail{} }
+
+// Write дописывает вывод и держит только последние engineTailBytes байт.
+func (t *engineTail) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.data = append(t.data, p...)
+	if extra := len(t.data) - engineTailBytes; extra > 0 {
+		t.data = append(t.data[:0], t.data[extra:]...)
+	}
+	return len(p), nil
+}
+
+// tail возвращает последние непустые строки одной строкой — для WARN-записи.
+func (t *engineTail) tail() string {
+	return strings.Join(t.lines(engineTailLines), " | ")
+}
+
+// reason возвращает последнюю непустую строку, обрезанную до engineReasonLen:
+// именно она уходит в heartbeat как причина отказа.
+func (t *engineTail) reason() string {
+	lines := t.lines(1)
+	if len(lines) == 0 {
+		return ""
+	}
+	return clipText(lines[0], engineReasonLen)
+}
+
+func (t *engineTail) lines(limit int) []string {
+	t.mu.Lock()
+	raw := string(t.data)
+	t.mu.Unlock()
+	parts := strings.Split(raw, "\n")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if line := strings.TrimSpace(part); line != "" {
+			kept = append(kept, line)
+		}
+	}
+	if limit > 0 && len(kept) > limit {
+		kept = kept[len(kept)-limit:]
+	}
+	return kept
 }
 
 func openEngineLog(dir string) (*os.File, error) {
