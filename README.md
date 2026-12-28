@@ -1,5 +1,9 @@
 # MyVpn · быстрый старт
 
+[Скачать ZIP с GitHub](https://github.com/WacArteec/MyVpn/archive/refs/heads/feature/local-cascade.zip) · [Пошаговое развёртывание без Git](docs/MyVpn-Deploy.md)
+
+Распакуйте архив в новую папку. Из корня проекта на Linux x86_64 или в Ubuntu WSL2 с Docker и Compose выполните `sh deploy/prepare.sh`. В папке `myvpn-bundle.XXXXXXXX` появятся Docker-образ, шаблоны и контрольные суммы.
+
 ## Как идёт трафик
 
 ```text
@@ -28,7 +32,7 @@ RU принимает клиентов. NL сам подключается к RU
 
 ## Как развернуть
 
-1. На ноутбуке в корне MyVpn выполните `make prod-image`, затем `docker save -o myvpn.tar myvpn:local`. Передайте архив и каталог `deploy/production` на оба VPS. На каждом выполните `docker load -i myvpn.tar`. Дальше работайте из каталога production.
+1. Выполните `sh deploy/prepare.sh` на ноутбуке. Передайте myvpn.tar, production.tar и SHA256SUMS из созданной папки на оба VPS. На каждом проверьте `sha256sum -c SHA256SUMS`, выполните `docker load -i myvpn.tar` и `tar -xf production.tar`. Дальше работайте из каталога production.
 2. На RU скопируйте `panel.env.example` в `panel.env`, задайте права 600. Заполните URL, логин администратора, OIDC и секреты. Для пароля БД и ключа сессий дважды отдельно выполните `openssl rand -hex 32`. Для VPN_ENC_KEYS укажите `k1:` и результат `openssl rand -base64 32` без пробела. Настройте HTTPS-прокси панели на `127.0.0.1:3000` без записи ссылок подписок в логи.
 
 ```sh

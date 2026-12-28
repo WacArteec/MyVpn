@@ -14,3 +14,5 @@ __pycache__/
 /deploy/production/*.pem
 /deploy/production/*.key
 /deploy/production/*.dump
+
+/myvpn-bundle.*/
