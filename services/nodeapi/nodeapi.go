@@ -28,6 +28,12 @@ const (
 // every occurrence; the engine config is otherwise unmodified.
 const StatsAddrPlaceholder = "__stats_addr__"
 
+// StatsPortPlaceholder is what the panel writes where an engine wants the bare
+// port of its counters listener and cannot take host:port (xray's api inbound
+// names the listen address and the port in two separate fields). The node
+// substitutes the port of the same address it picked for StatsAddrPlaceholder.
+const StatsPortPlaceholder = "__stats_port__"
+
 // HysteriaCertFile and HysteriaKeyFile are the self-signed TLS pair a node
 // writes into an endpoint's run directory. hysteria refuses to start without
 // either ACME or a certificate, and ACME is impossible on a node without

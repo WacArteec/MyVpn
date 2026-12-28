@@ -32,11 +32,23 @@ RUN apk add --no-cache curl && \
       "https://github.com/apernet/hysteria/releases/download/${HYSTERIA_VERSION}/hysteria-linux-amd64" && \
     chmod 0755 /out/hysteria
 
+# xray-core (VLESS + Reality) — релизный архив: распаковка даёт статический
+# бинарь без CGO, поэтому в distroless он работает как есть. Версия закреплена
+# ARG-ом: api stats (gRPC) читает клиент панели, и разъезд версий тут не нужен.
+ARG XRAY_VERSION=v26.12.22
+RUN apk add --no-cache curl unzip && \
+    curl -fsSL -o /tmp/xray.zip \
+      "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip" && \
+    unzip -q /tmp/xray.zip -d /tmp/xray && \
+    install -m 0755 /tmp/xray/xray /out/xray && \
+    rm -rf /tmp/xray.zip /tmp/xray
+
 # --- общий рантайм ---
 FROM gcr.io/distroless/static-debian12:nonroot AS runtime
 COPY --from=panel /out/vpn /app/vpn
 COPY --from=engines /out/olcrtc /usr/local/bin/olcrtc
 COPY --from=engines /out/hysteria /usr/local/bin/hysteria
+COPY --from=engines /out/xray /usr/local/bin/xray
 # Прод получает БД, OIDC и ключи из env (self-service); здесь только порт.
 ENV PORT=8080
 EXPOSE 8080

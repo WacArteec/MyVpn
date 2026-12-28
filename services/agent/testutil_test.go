@@ -61,19 +61,21 @@ func (m *markerDir) wait(name string, want int) {
 }
 
 // writeLoopEngine ставит скрипт, который живёт до сигнала и отмечает старт,
-// SIGHUP и SIGTERM в каталоге маркеров.
+// SIGHUP и SIGTERM в каталоге маркеров. Обработчики сигналов ставятся ДО
+// маркера старта: иначе тест, увидев старт, успевает послать SIGTERM раньше
+// trap, и shell умирает по умолчанию — без маркера term.
 func writeLoopEngine(t *testing.T, path string) {
 	t.Helper()
 	const script = `#!/bin/sh
 MARK="${ENGINE_MARKER_DIR:?}"
-printf 'start\n' >> "$MARK/start"
-printf '%s\n' "$$" >> "$MARK/pid"
 if [ -n "$ENGINE_IGNORE_TERM" ]; then
   trap ':' TERM
 else
   trap 'printf "term\n" >> "$MARK/term"; exit 0' TERM
 fi
 trap 'printf "hup\n" >> "$MARK/hup"' HUP
+printf '%s\n' "$$" >> "$MARK/pid"
+printf 'start\n' >> "$MARK/start"
 while :; do sleep 0.05; done
 `
 	writeScript(t, path, script)

@@ -1,9 +1,9 @@
 # cu3rd vpn
 
 Панель подписок и агент узла для VPN, который ходит через видеоконференции.
-Транспорт — `olcrtc` поверх конференции Kontur Talk (`centraluniversity.ktalk.ru`),
-следующим драйвером идёт `hysteria2`. Панель ничего не знает про конкретный
-протокол: она хранит конфигурацию endpoint'а и отдаёт её драйверу.
+Транспорты — `olcrtc` поверх конференции Kontur Talk (`centraluniversity.ktalk.ru`),
+`hysteria2` (QUIC) и `vless` + `Reality` (xray-core). Панель ничего не знает про
+конкретный протокол: она хранит конфигурацию endpoint'а и отдаёт её драйверу.
 
 ```
                     ┌──────────────────────────────┐
@@ -39,6 +39,7 @@
 | `services/protocol` | контракт драйверов + реестр |
 | `services/protocol/olcrtc` | ktalk/jitsi/telemost и т.д., транспорт datachannel |
 | `services/protocol/hysteria` | hysteria2: QUIC, ACME, obfs, per-user трафик |
+| `services/protocol/vless` | vless + Reality (xray-core): TCP без своего сертификата, per-user трафик по UUID |
 | `services/subscription` | выпуск и отзыв устройств, рендер клиентского конфига |
 | `services/nodeapi` | контракт панель ↔ агент (общий пакет, поля не расходятся) |
 | `services/agent` | супервизор движков, сбор трафика, отчёт на панель |
@@ -147,6 +148,25 @@ ACME требует 80/443 и публичного имени, которых у
 
 Подписка отдаётся как `hysteria2://<token>:<secret>@<host>:<port>/?sni=…&obfs=salamander&obfs-password=…#<метка>`
 (`/s/{token}/link`), клиентский YAML — `/s/{token}`.
+
+### vless + Reality
+
+Третий транспорт: TCP-порт узла отвечает как чужой TLS-сайт (`dest`/`sni`),
+своего сертификата нет. Движок — `xray` из релиза (`ARG XRAY_VERSION` в
+Dockerfile), конфигурацию рендерит драйвер, учёт трафика идёт через api-инбаунд
+xray по gRPC и считается по клиенту (UUID = `email` в конфигурации).
+
+```bash
+vpn admin endpoint --node grm --name "CU grm vless" --protocol vless --enable \
+  --config '{"port":8443,"sni":"cu3rd.ru","dest":"cu3rd.ru:443",
+             "private_key":"<xray x25519 private>","public_key":"<xray x25519 public>",
+             "short_ids":["0123456789abcdef"],"flow":"xtls-rprx-vision",
+             "fingerprint":"chrome","public_host":"109.120.137.209"}'
+```
+
+Порт открывается в фаерволе узла (`tcp_public`), ключи генерирует кнопка в
+админке или `xray x25519`. Подробности, проверка клиентом и диагностика —
+`docs/operations.md`.
 
 ## Эксплуатация
 

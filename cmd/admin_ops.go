@@ -14,6 +14,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol/hysteria"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol/olcrtc"
+	"git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
 	subsvc "git.cu3rd.ru/cu3rd/vpn/services/subscription"
 
 	"github.com/urfave/cli/v3"
@@ -53,7 +54,7 @@ var endpointCommandAdmin = &cli.Command{
 	Flags: []cli.Flag{
 		&cli.StringFlag{Name: "node", Required: true, Usage: "node name"},
 		&cli.StringFlag{Name: "name", Required: true, Usage: "endpoint name shown to users"},
-		&cli.StringFlag{Name: "protocol", Value: olcrtc.Kind, Usage: "olcrtc or hysteria"},
+		&cli.StringFlag{Name: "protocol", Value: olcrtc.Kind, Usage: "olcrtc, hysteria or vless"},
 		&cli.StringFlag{Name: "config", Usage: "protocol config as JSON; empty prints an example"},
 		&cli.BoolFlag{Name: "enable", Usage: "enable right away"},
 	},
@@ -147,12 +148,21 @@ var subscriptionCommandAdmin = &cli.Command{
 	},
 }
 
+// vlessExampleShortID — пример короткого идентификатора Reality: 8 байт hex.
+const vlessExampleShortID = "0123456789abcdef"
+
 func exampleConfig(kind string) string {
 	switch kind {
 	case olcrtc.Kind:
 		return `{"room":"https://centraluniversity.ktalk.ru/tn45vb5adfvc","provider":"ktalk","transport":"datachannel","dns":"8.8.8.8:53","mimo":"CU / ktalk"}`
 	case hysteria.Kind:
 		return `{"listen":":443","domain":"vpn.example.com","acme_email":"admin@example.com","obfs_password":"change-me-please","up_mbps":100,"down_mbps":500}`
+	case vless.Kind:
+		// Ключи Reality печатает `xray x25519` (или кнопка в админке): приватный
+		// остаётся на сервере, публичный уходит в клиентские URI.
+		return `{"port":8443,"sni":"cu3rd.ru","dest":"cu3rd.ru:443","private_key":"<xray x25519 private>",` +
+			`"public_key":"<xray x25519 public>","short_ids":["` + vlessExampleShortID + `"],` +
+			`"flow":"xtls-rprx-vision","fingerprint":"chrome","public_host":"<публичный IP узла>"}`
 	default:
 		return "{}"
 	}

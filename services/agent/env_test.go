@@ -19,41 +19,63 @@ import (
 // окружение в файл маркеров и живёт до SIGTERM.
 func writeEnvEngine(t *testing.T, path string) {
 	t.Helper()
+	// Дамп пишется атомарно в свой файл: два старта подряд не пишут в общий
+	// файл, а SIGTERM не может оборвать запись на середине. Порядок стартов
+	// фиксирует "order" — pid попадает туда только после того, как дамп цел.
 	writeScript(t, path, `#!/bin/sh
 MARK="${ENGINE_MARKER_DIR:?}"
 printf 'start\n' >> "$MARK/start"
-printf 'BEGIN\n' >> "$MARK/env.log"
-env >> "$MARK/env.log"
-printf 'END\n' >> "$MARK/env.log"
+tmp="$MARK/env.tmp.$$"
+env > "$tmp"
+mv "$tmp" "$MARK/env.$$"
+printf '%s\n' "$$" >> "$MARK/order"
 trap 'exit 0' TERM
 while :; do sleep 0.05; done
 `)
 }
 
-// envDumps возвращает окружение каждого старта движка в порядке запусков.
-func envDumps(t *testing.T, dir string) []map[string]string {
+// engineDump — один старт движка: pid, под которым он жил, и его окружение.
+type engineDump struct {
+	pid string
+	env map[string]string
+}
+
+// engineDumps возвращает завершённые дампы стартов в порядке запусков.
+// Старт, убитый до записи дампа, в списке не появляется: под SIGTERM движок
+// может не успеть сбросить окружение, и ждать от него дамп нельзя.
+func engineDumps(t *testing.T, dir string) []engineDump {
 	t.Helper()
-	body, err := os.ReadFile(filepath.Join(dir, "env.log"))
+	order, err := os.ReadFile(filepath.Join(dir, "order"))
 	if err != nil {
 		return nil
 	}
-	var dumps []map[string]string
-	current := map[string]string{}
-	for _, line := range strings.Split(string(body), "\n") {
-		switch {
-		case line == "BEGIN":
-			current = map[string]string{}
-		case line == "END":
-			dumps = append(dumps, current)
-		case line == "":
-		default:
+	var dumps []engineDump
+	for _, pid := range strings.Fields(string(order)) {
+		body, err := os.ReadFile(filepath.Join(dir, "env."+pid))
+		if err != nil {
+			continue
+		}
+		env := map[string]string{}
+		for _, line := range strings.Split(string(body), "\n") {
 			name, value, ok := strings.Cut(line, "=")
 			if ok {
-				current[name] = value
+				env[name] = value
 			}
 		}
+		dumps = append(dumps, engineDump{pid: pid, env: env})
 	}
 	return dumps
+}
+
+// envDumps — окружение каждого старта в порядке запусков.
+func envDumps(t *testing.T, dir string) []map[string]string {
+	t.Helper()
+	dumps := engineDumps(t, dir)
+	envs := make([]map[string]string, 0, len(dumps))
+	for _, dump := range dumps {
+		envs = append(envs, dump.env)
+	}
+	return envs
 }
 
 // TestSupervisorGivesEngineTheEndpointEnv — прокси из конфига endpoint обязан
@@ -133,8 +155,24 @@ func TestSupervisorRestartsEngineWhenProxyChanges(t *testing.T) {
 	after := sup.snapshots()
 	require.Len(t, after, 1)
 	assert.Greater(t, after[0].generation, before[0].generation)
-	require.Eventually(t, func() bool { return len(envDumps(t, markers.path)) == 2 }, 5*time.Second, 10*time.Millisecond)
-	assert.Equal(t, "http://127.0.0.1:18702", envDumps(t, markers.path)[1]["HTTPS_PROXY"])
+
+	// Ждём дамп именно НОВОГО процесса: старый убивают сразу после старта
+	// нового и он может не успеть сбросить окружение.
+	var fresh []engineDump
+	require.Eventually(t, func() bool {
+		fresh = nil
+		for _, dump := range engineDumps(t, markers.path) {
+			if dump.env["HTTPS_PROXY"] == "http://127.0.0.1:18702" {
+				fresh = append(fresh, dump)
+			}
+		}
+		return len(fresh) > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	// Тот же pid у двух дампов ничего не доказывает: ядро переиспользует
+	// номера, а убитый процесс может не успеть сбросить окружение. Факт
+	// перезапуска держат generation выше и второй маркер старта.
+	assert.GreaterOrEqual(t, markers.count("start"), 2)
+	_, _ = t, before
 }
 
 func TestEngineEnvReplacesInheritedValuesAndSorts(t *testing.T) {

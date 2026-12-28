@@ -173,10 +173,14 @@ func TestSupervisorKeepsRestartingUntilStopped(t *testing.T) {
 
 	waitFor(t, "много перезапусков подряд", func() bool { return markers.count("start") >= 12 })
 
-	states := sup.states()
-	require.Len(t, states, 1)
-	assert.Equal(t, nodeapi.StateError, states[0].State, "упавший движок виден в heartbeat как error")
-	assert.Contains(t, states[0].Error, "кодом 3")
+	// Окно между exec упавшего движка и его Wait супервизор видит как running:
+	// heartbeat опрашивает состояние периодически, поэтому ждём, пока хотя бы
+	// один опрос попадёт в error с причиной, а не ловим случайный момент.
+	waitFor(t, "состояние error в heartbeat", func() bool {
+		states := sup.states()
+		return len(states) == 1 && states[0].State == nodeapi.StateError &&
+			strings.Contains(states[0].Error, "кодом 3")
+	})
 
 	// Пока endpoint включён, попытки продолжаются — счётчик растёт, состояние
 	// остаётся error.
@@ -371,11 +375,21 @@ func TestSupervisorWaitsForCredentials(t *testing.T) {
 	assert.Equal(t, nodeapi.StateRunning, sup.states()[0].State)
 }
 
+// readPID ждёт маркер pid: скрипт движка пишет его отдельной строкой уже после
+// маркера старта, и тест не должен ловить окно между двумя записями.
 func readPID(t *testing.T, dir string) int {
 	t.Helper()
-	body, err := os.ReadFile(filepath.Join(dir, "pid"))
-	require.NoError(t, err)
-	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
-	require.NoError(t, err)
-	return pid
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		body, err := os.ReadFile(filepath.Join(dir, "pid"))
+		if err == nil {
+			pid, convErr := strconv.Atoi(strings.TrimSpace(string(body)))
+			require.NoError(t, convErr)
+			return pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("маркер pid не появился: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

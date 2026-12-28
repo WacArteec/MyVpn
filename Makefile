@@ -146,3 +146,10 @@ components:
 .PHONY: detect
 detect:
 	@python3 .ci/changes.py --base $(DETECT_BASE) --head $(DETECT_HEAD)
+
+# XRAY_BIN points at the matching release binary. This validates both rendered
+# inbound and client configs with xray’s own parser, not a shadow schema.
+.PHONY: xray-config-check
+xray-config-check:
+	@test -n "$(XRAY_BIN)" || (echo "Set XRAY_BIN=/path/to/xray"; exit 1)
+	XRAY_BIN="$(XRAY_BIN)" $(GO) test ./services/protocol/vless/ -run TestConfigsAcceptedByXray -count=1

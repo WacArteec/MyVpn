@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
+
 	"git.cu3rd.ru/cu3rd/vpn/models/device"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/subscription"
@@ -75,7 +77,14 @@ func TestPublicSubscriptionFeed(t *testing.T) {
 	// The alias answers with the exact same list.
 	alias := publicGet(t, f, "/s/"+sub.Token+"/link", "198.51.100.12:4000", "v2rayNG/1.9.0")
 	require.Equal(t, http.StatusOK, alias.Code)
-	assert.Equal(t, body, alias.Body.String())
+	// #update reflects request time; fetches that cross a second boundary
+	// legitimately differ by one, the content and server list stay identical.
+	bodyLines := strings.Split(body, "\n")
+	aliasLines := strings.Split(alias.Body.String(), "\n")
+	if len(bodyLines) > 1 && len(aliasLines) > 1 {
+		bodyLines[1], aliasLines[1] = "", ""
+	}
+	assert.Equal(t, bodyLines, aliasLines)
 
 	// Headers a bearer URL must carry.
 	assert.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"))

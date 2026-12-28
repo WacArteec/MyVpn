@@ -119,3 +119,176 @@ make detect DETECT_BASE=origin/master DETECT_HEAD=HEAD
 Руками: добавление узла и эндпоинта, порты, сертификаты, проверка транспорта
 и учёта трафика. CI только собирает образы и просит self-service обновить
 тег; сам он в кластер не ходит.
+## VLESS + Reality
+
+### Что это
+
+VLESS поверх Reality: TCP-соединение на порт узла выглядит как обычный визит на
+чужой TLS-сайт (`dest`/`sni`), своего сертификата у узла нет. Клиент получает
+UUID, сервер — пару x25519 и короткие идентификаторы.
+
+Конфигурация эндпоинта (jsonb, таблица `endpoints`):
+
+```json
+{
+  "port": 8443,
+  "sni": "cu3rd.ru",
+  "dest": "cu3rd.ru:443",
+  "private_key": "<xray x25519 private>",
+  "public_key": "<xray x25519 public>",
+  "short_ids": ["0123456789abcdef"],
+  "flow": "xtls-rprx-vision",
+  "fingerprint": "chrome",
+  "public_host": "109.120.137.209"
+}
+```
+
+- `private_key` — только в конфигурации эндпоинта в БД. Правило владельца:
+  секреты транспорта не живут ни в env, ни в манифестах, ни в git.
+- `public_key` уходит в клиентские URI (`pbk=`), `short_ids` — в `sid=`.
+- `public_host` — адрес, который клиент будет набирать. Пусто — клиент пойдёт
+  на `sni`, а это адрес кластерного traefik, не узла; для узлов задавай явно.
+- `flow` и `fingerprint` подставляются по умолчанию (`xtls-rprx-vision`,
+  `chrome`), если в конфигурации их нет.
+- Узловая раскладка SNI и публичного IP: grm — `cu3rd.ru` / `109.120.137.209`,
+  nxs — `git.cu3rd.ru` / `85.192.48.255`, xgrm — `drive.cu3rd.ru` /
+  `31.77.148.190`. Для каждого узла `dest` — это тот же домен с `:443`;
+  `public_host` — IP этого узла. Значения SNI/dest — именно пара для маскировки,
+  не публичный адрес подключения клиента.
+
+### Пара ключей Reality
+
+Считается на сервере панели (`crypto/ecdh`, X25519) — кнопкой
+«Сгенерировать ключи Reality» в форме эндпоинта или вручную бинарём движка:
+
+```bash
+xray x25519
+# PrivateKey: …   <- в private_key
+# Password (PublicKey): …   <- в public_key
+```
+
+Панель сверяет пару при сохранении: `public_key`, не выведенный из
+`private_key`, отклоняется. Склеенная из двух генераций пара проходит проверки
+формы и молча ломает рукопожатие у всех клиентов.
+
+### Добавить эндпоинт
+
+В админке: `/admin/endpoints` → «Новая точка доступа», протокол `vless`,
+блок «Reality / VLESS» — порт, SNI, dest, отпечаток, flow, shortId, публичный
+адрес; кнопка генерации ключей кладёт пару в JSON-конфигурацию.
+
+То же из CLI внутри пода панели (значения секретов не печатать в терминал
+общего доступа):
+
+```bash
+kubectl -n cu3rd-vpn-prod exec deploy/vpn-prod-web -- /app/vpn admin endpoint \
+  --node grm --name "CU grm vless" --protocol vless --enable \
+  --config '{"port":8443,"sni":"cu3rd.ru","dest":"cu3rd.ru:443",
+             "private_key":"<private>","public_key":"<public>",
+             "short_ids":["0123456789abcdef"],"flow":"xtls-rprx-vision",
+             "fingerprint":"chrome","public_host":"109.120.137.209"}'
+```
+
+Шаги после создания:
+
+1. Открыть TCP-порт в фаерволе узла: `hosts/firewall.toml` → `tcp_public`
+   нужного узла, затем `python3 hosts/render.py` и
+   `scripts/apply.sh <узел> --confirm` (репо `pxc1984/homelab`). Без этого
+   движок жив, а клиент не подключается — соединение режет nftables.
+2. Убедиться, что агент получил конфигурацию: `state=running` и heartbeat
+   online (`/admin/endpoints`, `kubectl -n cu3rd-vpn-prod logs deploy/vpn-prod-node`).
+3. Проверить клиентом с **другой** ноды (см. «Проверка»): клиент на той же
+   ноде, где эндпоинт, упирается в hairpin и висит в `connecting`.
+
+### Порты и SNI
+
+- Порт по умолчанию `8443/TCP`; контейнер работает под UID 10001, поэтому
+  порты ниже 1024 недоступны.
+- Один порт — один эндпоинт на узле. Два vless-эндпоинта на одной ноде должны
+  иметь разные порты (и оба открыты в фаерволе).
+- `dest`/`sni` должны быть доступны с самого узла: `curl -s -o /dev/null -w
+  '%{http_code}' https://cu3rd.ru` с ноды должен вернуть `200`/`301`. Если
+  узел не видит dest, Reality не отдаст ничего, кроме обрыва.
+- SNI `cu3rd.ru` отдаётся traefik'ом кластера с валидным сертификатом на всех
+  публичных IP узлов.
+
+### Учёт трафика
+
+Движок считает байты по клиенту (`email` в конфигурации xray = UUID
+креденшела). Агент раз в тик опрашивает api-инбаунд xray (`127.0.0.1:<порт>`,
+gRPC `StatsService.QueryStats` с `reset: true`), превращает ответ в дельты по
+UUID и отправляет их в панель тем же путём, что olcrtc и hysteria
+(`usage_samples`/`usage_hours`). Порт api выбирает сам узел, поэтому в
+конфигурации стоит плейсхолдер.
+
+Счётчик клиента, которого нет среди креденшелов эндпоинта (отозванная
+подписка), дропается с WARN в логе агента — трафик не приписывается наугад.
+
+Проверить, что учёт идёт:
+
+```bash
+kubectl -n cu3rd-vpn-prod logs deploy/vpn-prod-node | grep -i xray
+# в БД: последние часы по подписке
+DSN=$(kubectl -n cu3rd-vpn-prod get secret vpn-prod-db -o jsonpath='{.data.VPN_DB_DSN}' | base64 -d)
+kubectl -n postgres exec pg-1 -- psql "${DSN%%\?*}" -Atc \
+  "select subscription_id, hour, up, down from usage_hours order by hour desc limit 5"
+```
+
+### Проверка живого транспорта
+
+Клиентский конфиг и URI отдаёт подписка:
+
+- `https://vpn.cu3rd.ru/s/<token>` — документ (URI + `##name`/`##ip`),
+- `https://vpn.cu3rd.ru/s/<token>/link` — тот же документ файлом,
+- для User-Agent `ghostlane` — только строки URI.
+
+Проверка Xray-клиентом с **другой** ноды (например, home):
+
+```bash
+# На home запускается именно клиент: скачать подписку и запустить xray с локальным SOCKS.
+# <token> — токен своей подписки; не вставлять его в shell history/публичные логи.
+kubectl -n default run xray-client --restart=Never \
+  --image=ghcr.io/xtls/xray-core:v26.12.22 \
+  --overrides='{"spec":{"nodeSelector":{"kubernetes.io/hostname":"home"},
+    "containers":[{"name":"xray-client","image":"ghcr.io/xtls/xray-core:v26.12.22",
+      "command":["sh","-c","sleep 3600"],
+      "resources":{"requests":{"cpu":"25m","memory":"32Mi"},"limits":{"cpu":"250m","memory":"128Mi"}}}]}}'
+
+# Скопировать URI vless из /s/<token>, передать его во временный JSON
+# config (inbound socks 127.0.0.1:1080, outbound VLESS+Reality по URI),
+# затем запустить xray run -c /tmp/client.json в этом pod. Для исключения
+# URI-ошибок сначала выполнить XRAY_BIN=/usr/local/bin/xray make xray-config-check.
+# Затем из отдельного терминала:
+kubectl -n default exec xray-client -- curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me/ip
+kubectl -n default exec xray-client -- curl -s https://ifconfig.me/ip
+kubectl -n default exec xray-client -- curl --socks5-hostname 127.0.0.1:1080 -o /dev/null -w '%{speed_download}\n' \
+  'https://speed.cloudflare.com/__down?bytes=50000000'
+kubectl -n default delete pod xray-client
+```
+
+Ожидаемо: первый запрос возвращает IP узла эндпоинта, второй — адрес самой
+ноды-клиента, скорость на 50 МБ фиксируется в отчёте. Для xray-конфига можно
+взять полный пример, который драйвер возвращает для клиента; он использует
+те же параметры URI (`flow`, `sni`, `fp`, `pbk`, `sid`). Проверка Xray 26.10.31
+и 26.12.22 на `xray run -test` входит в тесты драйвера.
+
+### Диагностика
+
+| симптом | что смотреть |
+| --- | --- |
+| эндпоинт `error`, движок перезапускается | `kubectl -n cu3rd-vpn-prod logs deploy/vpn-prod-node` — агент печатает хвост вывода xray; конфиг можно проверить `xray run -test -c` |
+| эндпоинт `stopped`, «нет подписок» | в панели нет ни одной включённой подписки: движок не стартует с пустым списком клиентов |
+| клиент висит в `connecting` | hairpin (клиент на той же ноде), закрытый порт в фаерволе, недоступный с узла `dest` |
+| подключение есть, трафика в панели нет | api-инбаунд не отвечает (порт занят), в логе агента WARN «получить stats xray» |
+| `invalid "privateKey"` в логе движка | пара Reality битая: перегенерировать кнопкой и сохранить эндпоинт |
+
+### Тесты
+
+```bash
+go test ./services/protocol/vless/ ./services/agent/ ./services/subscription/
+XRAY_BIN=/path/to/xray go test ./services/protocol/vless/ -run Xray   # проверка движком
+```
+
+`TestConfigsAcceptedByXray` рендерит серверный и клиентский конфиг драйвером и
+отдаёт их настоящему `xray run -test`; без `XRAY_BIN` он пропускается, поэтому
+в CI его нет.

@@ -11,11 +11,21 @@ import (
 	"time"
 
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
+
+	statsService "github.com/xtls/xray-core/app/stats/command"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const (
 	statsBodyLimit = 8 * 1024 * 1024
 	statsTimeout   = 10 * time.Second
+	// xrayStatsTimeout ограничивает весь опрос api xray: недоступный
+	// api-инбаунд не должен задерживать тик остальных endpoint'ов.
+	xrayStatsTimeout = 5 * time.Second
+	// xrayCounterParts — сколько частей в имени счётчика xray
+	// (user>>>email>>>traffic>>>uplink).
+	xrayCounterParts = 4
 )
 
 // olcrtcStats — ответ /stats olcrtc. Поле link может быть bool, числом или
@@ -41,9 +51,15 @@ type statsSnapshot struct {
 	keys       map[string]trafficPair
 }
 
+// xrayStats — счётчики xray по имени клиента (email = uuid креденшела).
+type xrayStats map[string]trafficPair
+
 type statsCollector struct {
 	client *http.Client
 	now    func() int64
+	// xray опрашивает api-инбаунд xray. Поле, а не прямой вызов: тесты
+	// подменяют транспорт, не поднимая настоящий gRPC-сервер.
+	xray func(ctx context.Context, addr string) (xrayStats, error)
 
 	mu   sync.Mutex
 	last map[int64]statsSnapshot
@@ -56,6 +72,7 @@ func newStatsCollector() *statsCollector {
 	return &statsCollector{
 		client: &http.Client{Timeout: statsTimeout},
 		now:    func() int64 { return time.Now().Unix() },
+		xray:   queryXrayStats,
 		last:   make(map[int64]statsSnapshot),
 		gates:  make(map[int64]*sync.Mutex),
 	}
@@ -89,7 +106,7 @@ func (c *statsCollector) collect(ctx context.Context, snapshots []endpointSnapsh
 		if endpoint.state != nodeapi.StateRunning || endpoint.cfg.StatsAddr == "" {
 			continue
 		}
-		endpointSamples, link, err := c.collectEndpoint(ctx, endpoint)
+		endpointSamples, link, err := c.collectEndpoint(ctx, endpoint, logger)
 		if err != nil {
 			logger.Warn("не удалось получить статистику", "endpoint_id", endpoint.cfg.ID, "engine", endpoint.cfg.Engine, "error", err)
 			continue
@@ -101,7 +118,7 @@ func (c *statsCollector) collect(ctx context.Context, snapshots []endpointSnapsh
 	return samples
 }
 
-func (c *statsCollector) collectEndpoint(ctx context.Context, endpoint endpointSnapshot) ([]nodeapi.Sample, bool, error) {
+func (c *statsCollector) collectEndpoint(ctx context.Context, endpoint endpointSnapshot, logger logger) ([]nodeapi.Sample, bool, error) {
 	// Опрос одного endpoint'а целиком под его собственной блокировкой: два
 	// одновременных снимка не могут прочитать один и тот же предыдущий счётчик
 	// или обогнать друг друга по времени завершения.
@@ -130,6 +147,15 @@ func (c *statsCollector) collectEndpoint(ctx context.Context, endpoint endpointS
 			return nil, false, err
 		}
 		return hysteriaSamples(endpoint.cfg, stats, c.now()), true, nil
+	case "xray":
+		// Reset: движок отдаёт счётчики и обнуляет их, поэтому ответ — уже
+		// дельта, как у hysteria с clear=1. Состояния линка у xray нет:
+		// живой процесс и есть работающий инбаунд.
+		stats, err := c.xray(ctx, endpoint.cfg.StatsAddr)
+		if err != nil {
+			return nil, false, fmt.Errorf("получить stats xray: %w", err)
+		}
+		return xraySamples(endpoint.cfg, stats, c.now(), logger), true, nil
 	default:
 		return nil, false, fmt.Errorf("неизвестный движок %s", endpoint.cfg.Engine)
 	}
@@ -291,6 +317,100 @@ func counterDeltas(endpointID int64, tokens map[string]string, previous, current
 			Token:      token,
 			Up:         uint64ToInt64(up),
 			Down:       uint64ToInt64(down),
+			At:         at,
+		})
+	}
+	return samples
+}
+
+// queryXrayStats спрашивает api-инбаунд xray о счётчиках и обнуляет их.
+// Соединение живёт один опрос: панель и узел обмениваются данными раз в
+// несколько секунд, постоянный канал тут не нужен, а порванный gRPC-коннект
+// пришлось бы переподнимать вручную.
+func queryXrayStats(ctx context.Context, addr string) (xrayStats, error) {
+	ctx, cancel := context.WithTimeout(ctx, xrayStatsTimeout)
+	defer cancel()
+	// passthrough: адрес уже разрешён узлом (loopback), DNS-резолвер grpc тут
+	// только добавил бы задержку и лишний способ сломаться.
+	target := "passthrough:///" + addr
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("подключиться к api xray %s: %w", addr, err)
+	}
+	defer func() { _ = conn.Close() }()
+	resp, err := statsService.NewStatsServiceClient(conn).QueryStats(ctx, &statsService.QueryStatsRequest{Reset_: true})
+	if err != nil {
+		return nil, fmt.Errorf("QueryStats %s: %w", addr, err)
+	}
+	return parseXrayStats(resp.GetStat()), nil
+}
+
+// parseXrayStats оставляет только счётчики клиентов: inbound- и
+// outbound-счётчики считают то же самое, но без имени подписки.
+func parseXrayStats(stats []*statsService.Stat) xrayStats {
+	out := make(xrayStats)
+	for _, stat := range stats {
+		if stat == nil || stat.GetValue() <= 0 {
+			continue
+		}
+		direction, email, ok := splitXrayCounter(stat.GetName())
+		if !ok {
+			continue
+		}
+		pair := out[email]
+		if direction == "uplink" {
+			pair.Up += uint64(stat.GetValue())
+		} else {
+			pair.Down += uint64(stat.GetValue())
+		}
+		out[email] = pair
+	}
+	return out
+}
+
+// splitXrayCounter разбирает имя вида user>>>email>>>traffic>>>uplink.
+// Всё остальное — не счётчик клиента, и приписывать его подписке нельзя.
+func splitXrayCounter(name string) (direction, email string, ok bool) {
+	parts := strings.Split(name, ">>>")
+	if len(parts) != xrayCounterParts || parts[0] != "user" || parts[2] != "traffic" {
+		return "", "", false
+	}
+	if parts[3] != "uplink" && parts[3] != "downlink" {
+		return "", "", false
+	}
+	if parts[1] == "" {
+		return "", "", false
+	}
+	return parts[3], parts[1], true
+}
+
+// xraySamples сопоставляет счётчики клиентов с креденшелами endpoint'а. UUID
+// клиента и есть его идентификатор, поэтому отдельного маппинга нет. Счётчик
+// с чужим email — это подписка, отозванная уже после того, как движок прочитал
+// конфигурацию: такой сэмпл дропается с WARN, а не начисляется наугад.
+func xraySamples(cfg nodeapi.EndpointConfig, stats xrayStats, at int64, logger logger) []nodeapi.Sample {
+	if len(stats) == 0 {
+		return nil
+	}
+	tokens := make(map[string]string, len(cfg.Credentials))
+	for _, credential := range cfg.Credentials {
+		tokens[credential.KeyID] = credential.Token
+	}
+	samples := make([]nodeapi.Sample, 0, len(stats))
+	for email, pair := range stats {
+		token := tokens[email]
+		if token == "" {
+			logger.Warn("vless: счётчик неизвестного клиента", "endpoint_id", cfg.ID, "client", email)
+			continue
+		}
+		if pair.Up == 0 && pair.Down == 0 {
+			continue
+		}
+		samples = append(samples, nodeapi.Sample{
+			EndpointID: cfg.ID,
+			Token:      token,
+			Up:         uint64ToInt64(pair.Up),
+			Down:       uint64ToInt64(pair.Down),
 			At:         at,
 		})
 	}

@@ -346,12 +346,12 @@ func TestCollectorDoesNotBlockOtherEndpoints(t *testing.T) {
 	fastSnap := endpointSnapshot{cfg: fastCfg, state: nodeapi.StateRunning, generation: 1}
 	ctx := context.Background()
 
-	go func() { _, _, _ = collector.collectEndpoint(ctx, slowSnap) }()
+	go func() { _, _, _ = collector.collectEndpoint(ctx, slowSnap, &stuckLogger{}) }()
 	<-block
 
 	done := make(chan struct{})
 	go func() {
-		_, _, _ = collector.collectEndpoint(ctx, fastSnap)
+		_, _, _ = collector.collectEndpoint(ctx, fastSnap, &stuckLogger{})
 		close(done)
 	}()
 	select {

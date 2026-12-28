@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +27,9 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/hysteria"
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/olcrtc"
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
 )
 
 // OnlineWindow is how recently a device must have fetched the subscription to
@@ -274,7 +278,15 @@ func (s *Service) TouchDevice(ctx context.Context, sub *subscription.Subscriptio
 func (s *Service) CredentialsFor(ctx context.Context, subscriptionID, endpointID int64) (string, error) {
 	c, err := credential.Get(ctx, subscriptionID, endpointID)
 	if errors.Is(err, db.ErrNotExist) {
-		secret, mintErr := crypto.NewHex(32)
+		ep, endpointErr := endpoint.GetByID(ctx, endpointID)
+		if endpointErr != nil {
+			return "", fmt.Errorf("load endpoint %d to mint credential: %w", endpointID, endpointErr)
+		}
+		driver, driverErr := protocol.Get(ep.Protocol)
+		if driverErr != nil {
+			return "", driverErr
+		}
+		secret, mintErr := driver.NewSecret()
 		if mintErr != nil {
 			return "", mintErr
 		}
@@ -458,6 +470,8 @@ func shortProtocol(kind string) string {
 		return "Hy2"
 	case "olcrtc":
 		return "olcRTC"
+	case "vless":
+		return "VLESS"
 	default:
 		if kind == "" {
 			return "VPN"
@@ -477,6 +491,13 @@ func withServerLabel(uri, kind, name string) string {
 			return uri[:i+1] + name
 		}
 		return uri + "$" + name
+	case "vless":
+		parsed, err := url.Parse(uri)
+		if err != nil {
+			return uri
+		}
+		parsed.Fragment = name
+		return parsed.String()
 	default:
 		if i := strings.Index(uri, "#"); i >= 0 {
 			return uri[:i+1] + name
@@ -691,9 +712,41 @@ func (s *Service) attachClients(ctx context.Context, views []*View) error {
 		}
 		view.Client = client
 		view.EndpointName = "все серверы"
-		view.Protocol = "olcrtc + hysteria2"
+		view.Protocol = protocolLabel(client.ConfigBody)
 	}
 	return nil
+}
+
+// protocolLabel names the protocols a subscription actually got, so the account
+// page does not claim a transport that no enabled endpoint offers. The document
+// body carries one URI per server with its scheme, which is the only place the
+// mix is known here.
+func protocolLabel(body string) string {
+	seen := make(map[string]struct{}, 3)
+	for _, line := range strings.Split(body, "\n") {
+		scheme, _, ok := strings.Cut(strings.TrimSpace(line), "://")
+		if !ok {
+			continue
+		}
+		switch scheme {
+		case "hysteria2":
+			seen["Hy2"] = struct{}{}
+		case "olcrtc":
+			seen["olcRTC"] = struct{}{}
+		case "vless":
+			seen["VLESS"] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return "нет серверов"
+	}
+	labels := make([]string, 0, len(seen))
+	for _, label := range []string{"olcRTC", "Hy2", "VLESS"} {
+		if _, ok := seen[label]; ok {
+			labels = append(labels, label)
+		}
+	}
+	return strings.Join(labels, " + ")
 }
 
 // DeviceAddress is the last address a device fetched from, safe to show.

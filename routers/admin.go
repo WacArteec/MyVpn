@@ -26,6 +26,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
+	"git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
 	subsvc "git.cu3rd.ru/cu3rd/vpn/services/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/web"
 
@@ -64,6 +65,7 @@ func mountAdmin(h *Handlers, r chi.Router) {
 	r.Post("/admin/endpoints/{id}", h.requireAdmin(h.adminUpdateEndpoint))
 	r.Post("/admin/endpoints/{id}/toggle", h.requireAdmin(h.adminToggleEndpoint))
 	r.Post("/admin/endpoints/{id}/delete", h.requireSuperadmin(h.adminDeleteEndpoint))
+	r.Post("/admin/endpoints/reality-keys", h.requireSuperadmin(h.adminGenerateRealityKeys))
 	r.Get("/admin/subscriptions", h.requireAdmin(h.adminSubscriptions))
 	r.Post("/admin/subscriptions/{id}/toggle", h.requireAdmin(h.adminToggleSubscription))
 	r.Post("/admin/subscriptions/{id}/rotate", h.requireAdmin(h.adminRotateSubscription))
@@ -736,6 +738,25 @@ type adminEndpointForm struct {
 	HasProxy bool
 	// ClearProxy снимает прокси с эндпоинта.
 	ClearProxy bool
+	// Поля VLESS: они лежат в том же JSON, но вводятся отдельно, чтобы админ
+	// не собирал конфигурацию Reality руками. Пустое поле означает «не
+	// менять» — конфигурацию по-прежнему можно править в textarea.
+	VLESSPort        string
+	VLESSSNI         string
+	VLESSDest        string
+	VLESSFingerprint string
+	VLESSFlow        string
+	VLESSShortIDs    string
+	VLESSPublicHost  string
+	// VLESSPrivateKey показывается только в момент генерации: после
+	// сохранения ключ живёт в JSON-конфиге и в форму не возвращается.
+	VLESSPrivateKey string
+	// VLESSPublicKey — открытая половина пары, её можно показывать всегда.
+	VLESSPublicKey string
+	// VLESSHasKeys сообщает, что в конфигурации уже есть пара Reality.
+	VLESSHasKeys bool
+	// VLESSProtocol показывает блок полей: он имеет смысл только для vless.
+	VLESSProtocol bool
 }
 
 type adminEndpointsData struct {
@@ -745,6 +766,10 @@ type adminEndpointsData struct {
 	Protocols []string
 	Form      adminEndpointForm
 	Edit      bool
+	// Fingerprints и Flows — варианты полей Reality. Списки берутся из
+	// драйвера, чтобы форма не предлагала значение, которое он отклонит.
+	Fingerprints []string
+	Flows        []string
 }
 
 func (h *Handlers) adminEndpoints(w http.ResponseWriter, r *http.Request) {
@@ -785,6 +810,22 @@ func (h *Handlers) adminEditEndpoint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handlers) adminEndpointPageData(w http.ResponseWriter, r *http.Request, form adminEndpointForm, edit bool) (adminEndpointsData, error) {
+	if form.Protocol == vless.Kind {
+		form.VLESSProtocol = true
+		if strings.TrimSpace(form.Config) == "" {
+			form.Config = "{}"
+		}
+		if !strings.Contains(form.Config, "private_key") && !strings.Contains(form.Config, "public_key") {
+			if privateKey, publicKey, keyErr := vless.GenerateKeyPair(); keyErr == nil {
+				cfg, _ := decodeEndpointConfig(form.Config)
+				cfg["private_key"], cfg["public_key"] = privateKey, publicKey
+				if body, marshalErr := json.MarshalIndent(cfg, "", "  "); marshalErr == nil {
+					form.Config = string(body)
+				}
+			}
+		}
+		fillVlessForm(&form)
+	}
 	endpoints, err := endpoint.List(r.Context())
 	if err != nil {
 		return adminEndpointsData{}, fmt.Errorf("list endpoints: %w", err)
@@ -801,7 +842,10 @@ func (h *Handlers) adminEndpointPageData(w http.ResponseWriter, r *http.Request,
 	for _, ep := range endpoints {
 		rows = append(rows, adminEndpointRow{Endpoint: ep, NodeName: names[ep.NodeID]})
 	}
-	return adminEndpointsData{Base: h.adminBase(w, r, "Точки доступа"), Endpoints: rows, Nodes: nodes, Protocols: protocol.Kinds(), Form: form, Edit: edit}, nil
+	return adminEndpointsData{
+		Base: h.adminBase(w, r, "Точки доступа"), Endpoints: rows, Nodes: nodes, Protocols: protocol.Kinds(),
+		Form: form, Edit: edit, Fingerprints: vless.Fingerprints(), Flows: vless.Flows(),
+	}, nil
 }
 
 func (h *Handlers) adminCreateEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -818,7 +862,7 @@ func (h *Handlers) adminCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stored := form
-	stored.Config = applyEndpointProxy(form, "")
+	stored.Config = applyEndpointVless(form, applyEndpointProxy(form, ""))
 	if err := validateEndpointForm(r, stored); err != nil {
 		h.adminEndpointFormError(w, r, form, err.Error())
 		return
@@ -859,7 +903,7 @@ func (h *Handlers) adminUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 	// Прокси из отдельного поля складывается в JSON только здесь: в форме
 	// (и в её повторной отрисовке) секрета нет.
 	stored := form
-	stored.Config = applyEndpointProxy(form, current.Config)
+	stored.Config = applyEndpointVless(form, applyEndpointProxy(form, current.Config))
 	if err := validateEndpointForm(r, stored); err != nil {
 		h.adminEndpointFormError(w, r, form, err.Error())
 		return
@@ -943,7 +987,15 @@ func adminEndpointFormFromRequest(r *http.Request, edit bool) (adminEndpointForm
 	form := adminEndpointForm{
 		Name: strings.TrimSpace(r.FormValue("name")), Protocol: strings.TrimSpace(r.FormValue("protocol")), Config: r.FormValue("config"),
 		HTTPSProxy: strings.TrimSpace(r.FormValue("https_proxy")), NoProxy: strings.TrimSpace(r.FormValue("no_proxy")),
-		ClearProxy: r.FormValue("clear_proxy") == "on",
+		ClearProxy:       r.FormValue("clear_proxy") == "on",
+		VLESSPort:        strings.TrimSpace(r.FormValue("vless_port")),
+		VLESSSNI:         strings.TrimSpace(r.FormValue("vless_sni")),
+		VLESSDest:        strings.TrimSpace(r.FormValue("vless_dest")),
+		VLESSFingerprint: strings.TrimSpace(r.FormValue("vless_fingerprint")),
+		VLESSFlow:        strings.TrimSpace(r.FormValue("vless_flow")),
+		VLESSShortIDs:    strings.TrimSpace(r.FormValue("vless_short_ids")),
+		VLESSPublicHost:  strings.TrimSpace(r.FormValue("vless_public_host")),
+		VLESSProtocol:    strings.TrimSpace(r.FormValue("protocol")) == vless.Kind,
 	}
 	if edit {
 		form.ID, _ = adminPositiveID(chi.URLParam(r, "id"))
@@ -971,7 +1023,51 @@ func adminEndpointFormForDisplay(form adminEndpointForm) adminEndpointForm {
 	}
 	form.HasProxy = proxy != ""
 	form.ProxyHint = maskProxyURL(proxy)
+	if form.Protocol == vless.Kind {
+		fillVlessForm(&form)
+	}
 	return form
+}
+
+// fillVlessForm переносит значения JSON-конфига в поля формы: админ должен
+// видеть текущие port/sni/dest, а не собирать их заново по памяти.
+func fillVlessForm(form *adminEndpointForm) {
+	form.VLESSProtocol = true
+	cfg, ok := decodeEndpointConfig(form.Config)
+	if !ok {
+		return
+	}
+	form.VLESSPort = formatConfigNumber(cfg["port"])
+	form.VLESSSNI = endpointConfigString(cfg, "sni")
+	form.VLESSDest = endpointConfigString(cfg, "dest")
+	form.VLESSFingerprint = endpointConfigString(cfg, "fingerprint")
+	form.VLESSFlow = endpointConfigString(cfg, "flow")
+	form.VLESSPublicHost = endpointConfigString(cfg, "public_host")
+	form.VLESSShortIDs = strings.Join(configStrings(cfg["short_ids"]), ", ")
+	form.VLESSPublicKey = endpointConfigString(cfg, "public_key")
+	form.VLESSHasKeys = form.VLESSPublicKey != ""
+}
+
+func formatConfigNumber(value any) string {
+	number, ok := value.(json.Number)
+	if !ok {
+		return ""
+	}
+	return number.String()
+}
+
+func configStrings(value any) []string {
+	items, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if text, ok := item.(string); ok {
+			out = append(out, text)
+		}
+	}
+	return out
 }
 
 // applyEndpointProxy складывает поля формы в JSON-конфигурацию, которую увидит
@@ -1032,6 +1128,66 @@ func splitEndpointConfig(raw string) (string, string, string, bool) {
 		return raw, "", "", false
 	}
 	return string(body), proxy, noProxy, true
+}
+
+// applyEndpointVless складывает поля формы в JSON-конфигурацию vless. Пустое
+// поле оставляет значение из конфигурации: textarea — по-прежнему источник
+// правды для всего, чего нет в форме.
+func applyEndpointVless(form adminEndpointForm, config string) string {
+	if form.Protocol != vless.Kind {
+		return config
+	}
+	cfg, ok := decodeEndpointConfig(config)
+	if !ok {
+		return config
+	}
+	if port := strings.TrimSpace(form.VLESSPort); port != "" {
+		if value, err := strconv.Atoi(port); err == nil {
+			cfg["port"] = value
+		}
+	}
+	setConfigString(cfg, "sni", form.VLESSSNI)
+	setConfigString(cfg, "dest", form.VLESSDest)
+	setConfigString(cfg, "fingerprint", form.VLESSFingerprint)
+	setConfigString(cfg, "flow", form.VLESSFlow)
+	setConfigString(cfg, "public_host", form.VLESSPublicHost)
+	if ids := splitShortIDs(form.VLESSShortIDs); len(ids) > 0 {
+		cfg["short_ids"] = ids
+	}
+	// Пара Reality живёт только в конфигурации эндпоинта. Если её нет, панель
+	// генерирует её сама: эндпоинт без пары — нерабочий транспорт, и сохранять
+	// его в таком виде нельзя.
+	if endpointConfigString(cfg, "private_key") == "" || endpointConfigString(cfg, "public_key") == "" {
+		if privateKey, publicKey, err := vless.GenerateKeyPair(); err == nil {
+			cfg["private_key"], cfg["public_key"] = privateKey, publicKey
+		}
+	}
+	body, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return config
+	}
+	return string(body)
+}
+
+func setConfigString(cfg map[string]any, key, value string) {
+	if value == "" {
+		return
+	}
+	cfg[key] = value
+}
+
+// splitShortIDs принимает список через запятую, пробел или перевод строки.
+func splitShortIDs(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\n' || r == '\t'
+	})
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 // decodeEndpointConfig разбирает конфигурацию, сохраняя числа как есть:
@@ -1126,6 +1282,47 @@ func (h *Handlers) adminEndpointFormError(w http.ResponseWriter, r *http.Request
 		return
 	}
 	data.Base.Error = message
+	h.render(w, r, "admin/endpoint_form.html", data)
+}
+
+// adminGenerateRealityKeys генерирует пару Reality на сервере и кладёт её в
+// конфигурацию, которую админ потом сохраняет. Кнопка в форме отправляет сюда
+// ту же форму, что и сохранение: терять введённое из-за одной генерации незачем.
+func (h *Handlers) adminGenerateRealityKeys(w http.ResponseWriter, r *http.Request) {
+	if !h.checkCSRF(w, r) {
+		return
+	}
+	form, err := adminEndpointFormFromRequest(r, false)
+	if err != nil {
+		h.adminEndpointFormError(w, r, form, err.Error())
+		return
+	}
+	if id, parseErr := adminPositiveID(r.FormValue("endpoint_id")); parseErr == nil {
+		form.ID = id
+	}
+	if form.Protocol != vless.Kind {
+		h.adminEndpointFormError(w, r, form, "Ключи Reality относятся только к протоколу vless")
+		return
+	}
+	privateKey, publicKey, err := vless.GenerateKeyPair()
+	if err != nil {
+		h.adminError(w, r, fmt.Errorf("generate reality keys: %w", err))
+		return
+	}
+	cfg, ok := decodeEndpointConfig(form.Config)
+	if !ok {
+		cfg = map[string]any{}
+	}
+	cfg["private_key"], cfg["public_key"] = privateKey, publicKey
+	if body, marshalErr := json.MarshalIndent(cfg, "", "  "); marshalErr == nil {
+		form.Config = string(body)
+	}
+	data, err := h.adminEndpointPageData(w, r, form, form.ID != 0)
+	if err != nil {
+		h.adminError(w, r, err)
+		return
+	}
+	data.Flash = "Ключи Reality сгенерированы: пара лежит в JSON-конфигурации, сохраните точку доступа"
 	h.render(w, r, "admin/endpoint_form.html", data)
 }
 
@@ -1437,6 +1634,14 @@ func firstProtocol() string {
 	kinds := protocol.Kinds()
 	if len(kinds) == 0 {
 		return ""
+	}
+	// Страница новой точки сразу открывает Reality-блок; выберем vless
+	// первым, если он зарегистрирован. Список селекта при этом остаётся
+	// алфавитным — порядок не навязывается существующим протоколам.
+	for _, kind := range kinds {
+		if kind == vless.Kind {
+			return kind
+		}
 	}
 	return kinds[0]
 }

@@ -117,7 +117,12 @@ type managedEndpoint struct {
 // address: only the node knows which loopback port on its own machine is free.
 // The address is picked once per endpoint and kept across restarts.
 func (e *managedEndpoint) resolveStatsAddr(body string) (string, string, error) {
-	if !strings.Contains(body, nodeapi.StatsAddrPlaceholder) {
+	wantsAddr := strings.Contains(body, nodeapi.StatsAddrPlaceholder)
+	wantsPort := strings.Contains(body, nodeapi.StatsPortPlaceholder)
+	// Желаемое состояние могло прийти с плейсхолдером в самом адресе: панель
+	// не знает свободный порт узла, поэтому драйвер, которому нужен только
+	// порт (xray), подставляет адрес целиком.
+	if !wantsAddr && !wantsPort && e.cfg.StatsAddr != nodeapi.StatsAddrPlaceholder {
 		return body, e.cfg.StatsAddr, nil
 	}
 	if e.statsAddr == "" {
@@ -133,7 +138,15 @@ func (e *managedEndpoint) resolveStatsAddr(body string) (string, string, error) 
 			return "", "", fmt.Errorf("освободить порт счётчиков %s: %w", e.statsAddr, err)
 		}
 	}
-	return strings.ReplaceAll(body, nodeapi.StatsAddrPlaceholder, e.statsAddr), e.statsAddr, nil
+	body = strings.ReplaceAll(body, nodeapi.StatsAddrPlaceholder, e.statsAddr)
+	if wantsPort {
+		_, port, err := net.SplitHostPort(e.statsAddr)
+		if err != nil {
+			return "", "", fmt.Errorf("разобрать порт счётчиков %s: %w", e.statsAddr, err)
+		}
+		body = strings.ReplaceAll(body, nodeapi.StatsPortPlaceholder, port)
+	}
+	return body, e.statsAddr, nil
 }
 
 type supervisor struct {
@@ -341,9 +354,10 @@ func engineReloadsKeys(engine string) bool {
 // старте. hysteria с auth.type: userpass валидирует конфигурацию и падает с
 // кодом 1 на пустой карте userpass; olcrtc стартует и без ключей (у него
 // keys_file, который перечитывается по SIGHUP), поэтому его этот гейт не
-// касается.
+// касается. xray с пустым списком clients стартует, но никого не пускает:
+// держать такой инбаунд незачем, пока в панели нет ни одной подписки.
 func engineNeedsCredentials(engine string) bool {
-	return engine == "hysteria"
+	return engine == "hysteria" || engine == "xray"
 }
 
 func (s *supervisor) startEndpoint(endpoint *managedEndpoint) {
@@ -497,6 +511,8 @@ func engineCommand(engine, enginePath, configPath string) (*exec.Cmd, error) {
 		return exec.Command(enginePath, configPath), nil
 	case "hysteria":
 		return exec.Command(enginePath, "server", "-c", configPath), nil
+	case "xray":
+		return exec.Command(enginePath, "run", "-c", configPath), nil
 	default:
 		return nil, fmt.Errorf("неизвестный движок %s", engine)
 	}
@@ -799,7 +815,7 @@ func (s *supervisor) setLink(id int64, link bool) {
 
 func (s *supervisor) enginePath(engine string) (string, error) {
 	switch engine {
-	case "olcrtc", "hysteria":
+	case "olcrtc", "hysteria", "xray":
 		return filepath.Join(s.enginesDir, engine), nil
 	default:
 		return "", fmt.Errorf("неизвестный движок %s", engine)

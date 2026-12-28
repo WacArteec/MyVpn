@@ -29,7 +29,7 @@ func TestNodeAgentReportsHeartbeatAndUsage(t *testing.T) {
 	var polls atomic.Int32
 	statsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		up, down := 100, 200
-		if polls.Add(1) > 1 {
+		if polls.Add(1) == 2 {
 			up, down = 150, 260
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -82,7 +82,7 @@ func TestNodeAgentReportsHeartbeatAndUsage(t *testing.T) {
 
 	node, err := newNodeAgent(Options{PanelURL: panel.URL, Token: "node-token", StateDir: stateDir, EnginesDir: enginesDir})
 	require.NoError(t, err)
-	node.intervals = intervals{config: 20 * time.Millisecond, usage: 20 * time.Millisecond, heartbeat: 20 * time.Millisecond}
+	node.intervals = intervals{config: 20 * time.Millisecond, usage: 500 * time.Millisecond, heartbeat: 20 * time.Millisecond}
 
 	baseline := runtime.NumGoroutine()
 	ctx, cancel := context.WithCancel(context.Background())

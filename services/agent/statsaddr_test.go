@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"net"
 	"strings"
 	"testing"
 
@@ -63,4 +64,19 @@ func TestResolveStatsAddrUsesOnePortPerEndpoint(t *testing.T) {
 
 	// Две точки доступа на одном узле не делят порт.
 	assert.NotEqual(t, firstAddr, secondAddr)
+}
+
+// Xray требует порт api-инбаунда отдельно от его listen-адреса: агент должен
+// подставить в оба плейсхолдера один и тот же выбранный loopback-порт.
+func TestResolveStatsAddrFillsAddressAndPortPlaceholders(t *testing.T) {
+	endpoint := &managedEndpoint{cfg: nodeapi.EndpointConfig{StatsAddr: nodeapi.StatsAddrPlaceholder}}
+	body := `{"listen":"` + nodeapi.StatsAddrPlaceholder + `","port":"` + nodeapi.StatsPortPlaceholder + `"}`
+	resolved, addr, err := endpoint.resolveStatsAddr(body)
+	require.NoError(t, err)
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", host)
+	assert.Contains(t, resolved, `"listen":"`+addr+`"`)
+	assert.Contains(t, resolved, `"port":"`+port+`"`)
+	assert.NotContains(t, resolved, nodeapi.StatsPortPlaceholder)
 }

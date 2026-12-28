@@ -18,6 +18,9 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/routers"
 	"git.cu3rd.ru/cu3rd/vpn/services/auth"
 	"git.cu3rd.ru/cu3rd/vpn/services/bot"
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/hysteria"
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/olcrtc"
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
 	"git.cu3rd.ru/cu3rd/vpn/services/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/web"
 

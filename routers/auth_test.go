@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	_ "git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
+
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 	"git.cu3rd.ru/cu3rd/vpn/models/migrations"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
