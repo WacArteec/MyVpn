@@ -1,4 +1,4 @@
 {
   "web": ["web"],
-  "node": ["node", "node-nxs", "node-xgrm", "node-altu"]
+  "node": ["node-nxs", "node-xgrm", "node-altu"]
 }
