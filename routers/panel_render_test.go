@@ -155,3 +155,18 @@ func TestOldDeviceLinkRedirects(t *testing.T) {
 	require.Equal(t, http.StatusSeeOther, rec.Code)
 	assert.Equal(t, "/devices", rec.Header().Get("Location"))
 }
+
+// Форма точки доступа объясняет только то, что нужно для ввода: абзацы про
+// внутренности движка читателю не помогают.
+func TestEndpointFormHintsStayShort(t *testing.T) {
+	f := newAuthFixture(t)
+	seedPanel(t, f)
+
+	rec := f.do(http.MethodGet, "/admin/endpoints/new", nil, f.sessionCookies(), "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Reality / VLESS", "поля протокола остаются на месте")
+	assert.NotContains(t, body, "окружение процесса движка")
+	assert.NotContains(t, body, "инбаунда")
+	assert.NotContains(t, body, "рукопожатии")
+}
