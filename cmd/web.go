@@ -85,6 +85,14 @@ func runWeb(ctx context.Context, logLevel string) error {
 		}
 	}()
 
+	// Списки правил маршрутизации обновляет отдельная горутина: панель их
+	// только отдаёт, клиент не зависит от доступности upstream.
+	routingDone := make(chan struct{})
+	go func() {
+		defer close(routingDone)
+		handlers.Routing.Run(runCtx)
+	}()
+
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("panel listening", "addr", setting.HTTPAddr, "url", setting.AppURL, "version", setting.Version)
@@ -106,5 +114,6 @@ func runWeb(ctx context.Context, logLevel string) error {
 		return err
 	}
 	<-botDone
+	<-routingDone
 	return nil
 }

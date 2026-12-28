@@ -172,20 +172,11 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 	if cred.Secret == "" || cred.Token == "" {
 		return protocol.Client{}, fmt.Errorf("credential is incomplete")
 	}
-	host, port, err := net.SplitHostPort(c.Listen)
+	host, port, sni, err := dialTarget(c)
 	if err != nil {
-		return protocol.Client{}, fmt.Errorf("listen: %w", err)
+		return protocol.Client{}, err
 	}
-	switch {
-	case c.PublicHost != "":
-		host = c.PublicHost
-	case host == "", host == "0.0.0.0", host == "::":
-		host = c.Domain
-	}
-	sni := c.SNI
-	if sni == "" {
-		sni = c.Domain
-	}
+	portText := strconv.Itoa(port)
 	selfSigned := c.selfSigned()
 	q := url.Values{}
 	if sni != "" {
@@ -213,12 +204,74 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 	uri := url.URL{
 		Scheme:   "hysteria2",
 		User:     url.UserPassword(cred.Token, cred.Secret),
-		Host:     net.JoinHostPort(host, port),
+		Host:     net.JoinHostPort(host, portText),
 		Path:     "/",
 		RawQuery: q.Encode(),
 		Fragment: label,
 	}
-	return protocol.Client{URI: uri.String(), ConfigName: defaultConfig, ConfigBody: string(clientYAML(c, cred, host, port, sni))}, nil
+	return protocol.Client{URI: uri.String(), ConfigName: defaultConfig, ConfigBody: string(clientYAML(c, cred, host, portText, sni))}, nil
+}
+
+// dialTarget is the address a client dials: the admin-declared public host,
+// otherwise the listen host, otherwise the certificate name.
+func dialTarget(c *Config) (string, int, string, error) {
+	host, portText, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("listen: %w", err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, "", fmt.Errorf("listen port %q is not a port number", portText)
+	}
+	switch {
+	case c.PublicHost != "":
+		host = c.PublicHost
+	case host == "", host == "0.0.0.0", host == "::":
+		host = c.Domain
+	}
+	sni := c.SNI
+	if sni == "" {
+		sni = c.Domain
+	}
+	return host, port, sni, nil
+}
+
+// Proxy implements protocol.ProxyDriver: the hysteria2 outbound of mihomo.
+// Hysteria's userpass authentication takes one string, "user:password", and
+// mihomo sends the password field verbatim — the same pair the URI carries.
+func (Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.Proxy, error) {
+	c, err := parseConfig(ep.Config)
+	if err != nil {
+		return nil, err
+	}
+	c.withDefaults()
+	if cred.Secret == "" || cred.Token == "" {
+		return nil, fmt.Errorf("credential is incomplete")
+	}
+	host, port, sni, err := dialTarget(c)
+	if err != nil {
+		return nil, err
+	}
+	proxy := protocol.Proxy{
+		"type":     "hysteria2",
+		"server":   host,
+		"port":     port,
+		"password": cred.Token + ":" + cred.Secret,
+		"udp":      true,
+		"up":       fmt.Sprintf("%d Mbps", c.UpMbps),
+		"down":     fmt.Sprintf("%d Mbps", c.DownMbps),
+	}
+	if sni != "" {
+		proxy["sni"] = sni
+	}
+	if c.selfSigned() {
+		proxy["skip-cert-verify"] = true
+	}
+	if c.ObfsPassword != "" {
+		proxy["obfs"] = "salamander"
+		proxy["obfs-password"] = c.ObfsPassword
+	}
+	return proxy, nil
 }
 
 // Server implements protocol.Driver.

@@ -23,6 +23,7 @@ var migrations = []migration{
 	{"widen node version", v3WidenNodeVersion},
 	{"record endpoint engine state", v4EndpointState},
 	{"one subscription per account with devices", v5UserSubscriptionAndDevices},
+	{"routing profiles, lists, rules and endpoint roles", v6Routing},
 }
 
 // Version stores the current schema version.

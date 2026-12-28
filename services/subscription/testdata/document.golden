@@ -1,0 +1,16 @@
+#name: CU VPN
+#update: 1700
+#refresh: 10m
+#used: 2.00kb
+
+olcrtc://ktalk?datachannel@https://centraluniversity.ktalk.ru/tn45vb5adfvc#secret$grm · olcRTC
+##name: grm · olcRTC
+##ip: 109.120.137.209
+
+hysteria2://tok:s3cr3t@109.120.137.209:18443/?sni=hy.cu3rd.ru&insecure=1#grm_%C2%B7_Hy2
+##name: grm · Hy2
+##ip: 109.120.137.209
+
+vless://b2c1f0a4-1111-4a4a-8b8b-000000000001@109.120.137.209:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=cu3rd.ru&fp=chrome&pbk=bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28&sid=0123456789abcdef&type=tcp#grm_%C2%B7_VLESS
+##name: grm · VLESS
+##ip: 109.120.137.209

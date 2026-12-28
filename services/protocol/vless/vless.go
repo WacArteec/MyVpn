@@ -301,6 +301,45 @@ func (d Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol
 	return protocol.Client{URI: uri, ConfigName: ConfigName, ConfigBody: string(body)}, nil
 }
 
+// Proxy implements protocol.ProxyDriver: the vless outbound of mihomo with
+// the Reality handshake the server expects.
+func (d Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.Proxy, error) {
+	c, err := parseConfig(ep.Config)
+	if err != nil {
+		return nil, err
+	}
+	if len(c.ShortIDs) == 0 {
+		return nil, fmt.Errorf("endpoint has no short id: clients cannot complete the handshake")
+	}
+	uuid := d.KeyID(cred.Secret)
+	if _, err := parseUUID(uuid); err != nil {
+		return nil, fmt.Errorf("credential of %q is not a UUID: %w", cred.Label, err)
+	}
+	host := c.PublicHost
+	if host == "" {
+		host = c.SNI
+	}
+	proxy := protocol.Proxy{
+		"type":               "vless",
+		"server":             host,
+		"port":               c.Port,
+		"uuid":               uuid,
+		"network":            "tcp",
+		"tls":                true,
+		"udp":                true,
+		"servername":         c.SNI,
+		"client-fingerprint": c.Fingerprint,
+		"reality-opts": map[string]any{
+			"public-key": c.PublicKey,
+			"short-id":   c.ShortIDs[0],
+		},
+	}
+	if c.Flow != "" {
+		proxy["flow"] = c.Flow
+	}
+	return proxy, nil
+}
+
 // Server implements protocol.Driver.
 func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions) (protocol.ServerSpec, error) {
 	c, err := parseConfig(ep.Config)

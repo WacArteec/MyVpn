@@ -38,6 +38,28 @@ type Client struct {
 	ConfigBody string
 }
 
+// Proxy is one entry of a YAML-configured client's proxies list (mihomo,
+// clash, stash): the keys are the client's own spelling. The caller fills in
+// the name, so a driver never sets it.
+type Proxy map[string]any
+
+// ProxyDriver is implemented by drivers whose tunnel a YAML client can carry.
+// olcrtc has no such client — it rides a conference data channel — so it
+// simply does not implement this.
+type ProxyDriver interface {
+	Proxy(ep Endpoint, cred Credential) (Proxy, error)
+}
+
+// ProxyOf renders the YAML-client form of an endpoint, or nil when the
+// protocol has no outbound in such a client.
+func ProxyOf(d Driver, ep Endpoint, cred Credential) (Proxy, error) {
+	pd, ok := d.(ProxyDriver)
+	if !ok {
+		return nil, nil
+	}
+	return pd.Proxy(ep, cred)
+}
+
 // ServerSpec is what the node agent must run for one endpoint.
 type ServerSpec struct {
 	// Engine names the binary the agent supervises.

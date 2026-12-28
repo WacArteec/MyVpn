@@ -76,6 +76,23 @@ func (h *Handlers) subscriptionFeed(w http.ResponseWriter, r *http.Request) {
 	// the # fields (Ghostlane does): title and refresh interval.
 	head.Set("Profile-Title", feed.Name)
 	head.Set("Profile-Update-Interval", "10")
+	// A YAML client gets a config file from the same URL. The URI forms stay
+	// byte-identical: a client that used the link before must not notice the
+	// feature.
+	if subservice.IsMihomo(userAgent) {
+		config, err := h.Subs.MihomoFeed(r.Context(), feed)
+		if err != nil {
+			slog.ErrorContext(r.Context(), "render mihomo config", "subscription", feed.Name, "error", err)
+			writePlain(w, http.StatusInternalServerError, "internal error\n")
+			return
+		}
+		head.Set("Content-Type", "text/yaml; charset=utf-8")
+		head.Set("Cache-Control", "no-store")
+		head.Set("X-Robots-Tag", "noindex, nofollow")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, config)
+		return
+	}
 	writePlain(w, http.StatusOK, body)
 }
 

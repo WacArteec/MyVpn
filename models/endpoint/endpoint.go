@@ -30,7 +30,29 @@ type Endpoint struct {
 	StateError string `xorm:"TEXT"`
 	// StateUnix — когда это состояние наблюдалось.
 	StateUnix int64 `xorm:"NOT NULL DEFAULT 0"`
+	// Role — куда ведёт выход: foreign (за рубежом) или ru (узел в РФ).
+	// Разделение нужно рендеру mihomo: клиент получает российский адрес для
+	// всего, что не заблокировано.
+	Role string `xorm:"VARCHAR(16) NOT NULL DEFAULT 'foreign'"`
 }
+
+// Roles an endpoint may carry.
+const (
+	RoleForeign = "foreign"
+	RoleRU      = "ru"
+)
+
+// NormalizeRole maps an empty or unknown value to the historical role: every
+// endpoint that existed before roles were introduced is a foreign exit.
+func NormalizeRole(role string) string {
+	if role == RoleRU {
+		return RoleRU
+	}
+	return RoleForeign
+}
+
+// ValidRole reports whether the admin form may store the value.
+func ValidRole(role string) bool { return role == RoleForeign || role == RoleRU }
 
 func init() { db.RegisterModel(new(Endpoint)) }
 
@@ -54,7 +76,7 @@ func Create(ctx context.Context, nodeID int64, name, protocol, config string) (*
 	now := time.Now().Unix()
 	e := &Endpoint{
 		NodeID: nodeID, Name: name, Protocol: protocol, Config: config,
-		CreatedUnix: now, UpdatedUnix: now,
+		Role: RoleForeign, CreatedUnix: now, UpdatedUnix: now,
 	}
 	if _, err := db.GetEngine(ctx).Insert(e); err != nil {
 		return nil, err
@@ -107,6 +129,16 @@ func ListByNode(ctx context.Context, nodeID int64) ([]*Endpoint, error) {
 func Update(ctx context.Context, id int64, name, protocol, config string) error {
 	_, err := db.GetEngine(ctx).ID(id).Cols("name", "protocol", "config", "updated_unix").
 		Update(&Endpoint{Name: name, Protocol: protocol, Config: config, UpdatedUnix: time.Now().Unix()})
+	return err
+}
+
+// SetRole moves an endpoint between the foreign and the RU exits.
+func SetRole(ctx context.Context, id int64, role string) error {
+	if !ValidRole(role) {
+		return fmt.Errorf("role %q is not one of foreign/ru: %w", role, db.ErrInvalidArgument)
+	}
+	_, err := db.GetEngine(ctx).ID(id).Cols("role", "updated_unix").
+		Update(&Endpoint{Role: role, UpdatedUnix: time.Now().Unix()})
 	return err
 }
 

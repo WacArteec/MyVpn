@@ -1,0 +1,344 @@
+package subscription
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+
+	routemodel "git.cu3rd.ru/cu3rd/vpn/models/routing"
+	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
+
+	"gopkg.in/yaml.v3"
+)
+
+// mihomoAgents are the client families that import a YAML config instead of a
+// URI list. The match is a substring of the User-Agent, lower-cased: the
+// clients all put their name and version at the start of the header.
+var mihomoAgents = []string{"mihomo", "clash", "stash"}
+
+// IsMihomo reports whether the client asked for the YAML rendering.
+func IsMihomo(userAgent string) bool {
+	low := strings.ToLower(strings.TrimSpace(userAgent))
+	for _, needle := range mihomoAgents {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// MihomoInput is the routing configuration the YAML is rendered from. It comes
+// from the database, not from code: a new rule is a row.
+type MihomoInput struct {
+	Profile  *routemodel.Profile
+	Groups   []*routemodel.Group
+	RuleSets []*routemodel.RuleSet
+	Rules    []*routemodel.Rule
+	// RulesBaseURL is the prefix of the public list route, so a rule-provider
+	// points at the panel and never at the upstream.
+	RulesBaseURL string
+}
+
+// MihomoFeed renders one subscription as a mihomo/clash YAML config with the
+// separate-tunneling rules of the active profile.
+func (s *Service) MihomoFeed(ctx context.Context, feed *Feed) (string, error) {
+	profile, err := routemodel.DefaultProfile(ctx)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimRight(setting.AppURL, "/") + "/rules/"
+	if !profile.Enabled {
+		// Профиль выключен: клиент получает тот же набор прокси и одну
+		// группу без правил разделения. Российский выход по умолчанию при
+		// этом не выбирается — правило выключено осознанно.
+		return feed.MihomoYAML(MihomoInput{
+			Profile: profile,
+			Groups: []*routemodel.Group{{
+				Name: "PROXY", Kind: routemodel.KindSelect, Members: `["{{foreign}}"]`,
+			}},
+			Rules: []*routemodel.Rule{{
+				Type: "MATCH", TargetGroup: "PROXY",
+			}},
+			RulesBaseURL: base,
+		})
+	}
+	doc, err := routemodel.LoadDocument(ctx, profile.ID)
+	if err != nil {
+		return "", err
+	}
+	return feed.MihomoYAML(MihomoInput{
+		Profile: doc.Profile, Groups: doc.Groups, RuleSets: doc.RuleSets,
+		Rules: doc.Rules, RulesBaseURL: base,
+	})
+}
+
+// MihomoYAML builds the YAML body. The layout follows the reference mihomo
+// template, but the traffic that is not blocked goes to the RU exits instead
+// of DIRECT: the client must keep a Russian address, not the home one.
+//
+// The rule list is data. A rule whose rule-provider has not been downloaded
+// yet is skipped: mihomo refuses a config that names an absent provider, and
+// the first minutes after a fresh start have no bodies.
+func (f *Feed) MihomoYAML(in MihomoInput) (string, error) {
+	proxies := make([]map[string]any, 0, len(f.Servers))
+	foreign := make([]string, 0, len(f.Servers))
+	ru := make([]string, 0, 4)
+	for _, server := range f.Servers {
+		if server.Proxy == nil {
+			continue
+		}
+		entry := make(map[string]any, len(server.Proxy)+1)
+		for key, value := range server.Proxy {
+			entry[key] = value
+		}
+		entry["name"] = server.Name
+		proxies = append(proxies, entry)
+		if server.Role == "ru" {
+			ru = append(ru, server.Name)
+		} else {
+			foreign = append(foreign, server.Name)
+		}
+	}
+
+	groups, err := mihomoGroups(in.Groups, foreign, ru)
+	if err != nil {
+		return "", err
+	}
+	providers := mihomoProviders(in.RuleSets, in.RulesBaseURL)
+	rules := mihomoRules(in.Rules, providers)
+
+	config := mihomoConfig{
+		MixedPort:         7890,
+		AllowLAN:          true,
+		BindAddress:       "*",
+		Mode:              "rule",
+		LogLevel:          "info",
+		IPv6:              false,
+		UnifiedDelay:      true,
+		TCPConcurrent:     true,
+		KeepAliveInterval: 30,
+		Profile:           mihomoProfile{StoreSelected: true, StoreFakeIP: true},
+		Sniffer: mihomoSniffer{
+			Enable: true, ForceDNSMapping: true, ParsePureIP: true,
+			Sniff: map[string]mihomoSniffPorts{
+				"HTTP": {Ports: []string{"80", "8080-8880"}},
+				"TLS":  {Ports: []string{"443", "8443"}},
+			},
+		},
+		TUN: mihomoTun{
+			Enable: true, Stack: "gvisor", AutoRoute: true, AutoDetectInterface: true,
+			StrictRoute: true, DNSHijack: []string{"any:53", "tcp://any:53"},
+		},
+		DNS: mihomoDNS{
+			Enable: true, IPv6: false, EnhancedMode: "fake-ip", FakeIPRange: "198.18.0.1/16",
+			// Без ссылок на группы: пустая группа DNS не обслуживает, и
+			// резолв зависел бы от того, есть ли сейчас RU-выход.
+			DefaultNameserver:     []string{"https://94.140.14.14/dns-query", "https://8.8.8.8/dns-query"},
+			ProxyServerNameserver: []string{"https://94.140.14.14/dns-query", "https://8.8.8.8/dns-query"},
+			DirectNameserver:      []string{"https://77.88.8.8/dns-query", "system"},
+			Nameserver:            []string{"https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query"},
+		},
+		Proxies:       proxies,
+		ProxyGroups:   groups,
+		RuleProviders: providers,
+		Rules:         rules,
+	}
+	if len(providers) == 0 {
+		config.RuleProviders = nil
+	}
+	var buf bytes.Buffer
+	encoder := yaml.NewEncoder(&buf)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(config); err != nil {
+		return "", fmt.Errorf("render mihomo yaml: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return "", fmt.Errorf("render mihomo yaml: %w", err)
+	}
+	return buf.String(), nil
+}
+
+// mihomoGroups expands the placeholders of every group into the live proxies
+// of the subscription. A group whose members expand to nothing is emitted
+// empty: that is the RU case before the first RU node exists, and the file
+// stays parseable.
+func mihomoGroups(source []*routemodel.Group, foreign, ru []string) ([]mihomoGroup, error) {
+	groups := make([]mihomoGroup, 0, len(source))
+	for _, group := range source {
+		members, err := group.MemberList()
+		if err != nil {
+			return nil, err
+		}
+		expanded := make([]string, 0, len(members))
+		seen := make(map[string]struct{}, len(members))
+		add := func(name string) {
+			if name == "" {
+				return
+			}
+			if _, dup := seen[name]; dup {
+				return
+			}
+			seen[name] = struct{}{}
+			expanded = append(expanded, name)
+		}
+		for _, member := range members {
+			switch member {
+			case routemodel.PlaceholderForeign:
+				for _, name := range foreign {
+					add(name)
+				}
+			case routemodel.PlaceholderRU:
+				for _, name := range ru {
+					add(name)
+				}
+			default:
+				add(member)
+			}
+		}
+		groupKind := group.Kind
+		if !routemodel.ValidKind(groupKind) {
+			groupKind = routemodel.KindSelect
+		}
+		groups = append(groups, mihomoGroup{
+			Name: group.Name, Type: groupKind, Proxies: expanded,
+			URL: group.TestURL, Interval: group.IntervalS, Hidden: group.Hidden,
+		})
+	}
+	return groups, nil
+}
+
+// mihomoProviders lists the rule sets the client may fetch from us: only the
+// enabled ones that already carry bytes. A provider without a body would be a
+// 404 on the client side, which mihomo treats as a broken config.
+func mihomoProviders(source []*routemodel.RuleSet, baseURL string) map[string]mihomoProvider {
+	providers := make(map[string]mihomoProvider, len(source))
+	for _, set := range source {
+		if !set.Enabled || !set.Downloaded() {
+			continue
+		}
+		providers[set.Slug] = mihomoProvider{
+			Type: "http", Behavior: set.Behavior, Format: set.Format,
+			URL: baseURL + set.Slug, Path: ruleSetPath(set), Interval: set.IntervalS,
+		}
+	}
+	return providers
+}
+
+// ruleSetPath is where the client caches the list; the extension follows the
+// format so the client's own reader picks the right parser.
+func ruleSetPath(set *routemodel.RuleSet) string {
+	ext := ".mrs"
+	switch set.Format {
+	case routemodel.FormatYAML:
+		ext = ".yaml"
+	case routemodel.FormatText:
+		ext = ".lst"
+	}
+	return "./rule-sets/" + set.Slug + ext
+}
+
+// mihomoRules renders the rules section. MATCH is forced to the end even if a
+// row slipped past the form validation: anything after MATCH is dead weight.
+func mihomoRules(source []*routemodel.Rule, providers map[string]mihomoProvider) []string {
+	lines := make([]string, 0, len(source))
+	match := ""
+	for _, rule := range source {
+		if rule.Type == "MATCH" {
+			match = "MATCH," + rule.TargetGroup
+			continue
+		}
+		if rule.Type == "RULE-SET" {
+			slug, _, _ := strings.Cut(rule.Payload, ",")
+			if _, ok := providers[slug]; !ok {
+				continue
+			}
+		}
+		line := rule.Type
+		if rule.Payload != "" {
+			line += "," + rule.Payload
+		}
+		line += "," + rule.TargetGroup
+		lines = append(lines, line)
+	}
+	if match == "" {
+		match = "MATCH,DIRECT"
+	}
+	return append(lines, match)
+}
+
+// mihomoConfig is the top-level YAML document. Only the parts that the panel
+// actually decides are data; the rest are defaults of the file format.
+type mihomoConfig struct {
+	MixedPort         int                       `yaml:"mixed-port"`
+	AllowLAN          bool                      `yaml:"allow-lan"`
+	BindAddress       string                    `yaml:"bind-address"`
+	Mode              string                    `yaml:"mode"`
+	LogLevel          string                    `yaml:"log-level"`
+	IPv6              bool                      `yaml:"ipv6"`
+	UnifiedDelay      bool                      `yaml:"unified-delay"`
+	TCPConcurrent     bool                      `yaml:"tcp-concurrent"`
+	KeepAliveInterval int                       `yaml:"keep-alive-interval"`
+	Profile           mihomoProfile             `yaml:"profile"`
+	Sniffer           mihomoSniffer             `yaml:"sniffer"`
+	TUN               mihomoTun                 `yaml:"tun"`
+	DNS               mihomoDNS                 `yaml:"dns"`
+	Proxies           []map[string]any          `yaml:"proxies"`
+	ProxyGroups       []mihomoGroup             `yaml:"proxy-groups"`
+	RuleProviders     map[string]mihomoProvider `yaml:"rule-providers,omitempty"`
+	Rules             []string                  `yaml:"rules"`
+}
+
+type mihomoProfile struct {
+	StoreSelected bool `yaml:"store-selected"`
+	StoreFakeIP   bool `yaml:"store-fake-ip"`
+}
+
+type mihomoSniffPorts struct {
+	Ports []string `yaml:"ports"`
+}
+
+type mihomoSniffer struct {
+	Enable          bool                        `yaml:"enable"`
+	ForceDNSMapping bool                        `yaml:"force-dns-mapping"`
+	ParsePureIP     bool                        `yaml:"parse-pure-ip"`
+	Sniff           map[string]mihomoSniffPorts `yaml:"sniff"`
+}
+
+type mihomoTun struct {
+	Enable              bool     `yaml:"enable"`
+	Stack               string   `yaml:"stack"`
+	AutoRoute           bool     `yaml:"auto-route"`
+	AutoDetectInterface bool     `yaml:"auto-detect-interface"`
+	StrictRoute         bool     `yaml:"strict-route"`
+	DNSHijack           []string `yaml:"dns-hijack"`
+}
+
+type mihomoDNS struct {
+	Enable                bool     `yaml:"enable"`
+	IPv6                  bool     `yaml:"ipv6"`
+	EnhancedMode          string   `yaml:"enhanced-mode"`
+	FakeIPRange           string   `yaml:"fake-ip-range"`
+	DefaultNameserver     []string `yaml:"default-nameserver"`
+	ProxyServerNameserver []string `yaml:"proxy-server-nameserver"`
+	DirectNameserver      []string `yaml:"direct-nameserver"`
+	Nameserver            []string `yaml:"nameserver"`
+}
+
+type mihomoGroup struct {
+	Name     string   `yaml:"name"`
+	Type     string   `yaml:"type"`
+	Proxies  []string `yaml:"proxies"`
+	URL      string   `yaml:"url,omitempty"`
+	Interval int      `yaml:"interval,omitempty"`
+	Hidden   bool     `yaml:"hidden,omitempty"`
+}
+
+type mihomoProvider struct {
+	Type     string `yaml:"type"`
+	Behavior string `yaml:"behavior"`
+	Format   string `yaml:"format"`
+	URL      string `yaml:"url"`
+	Path     string `yaml:"path"`
+	Interval int    `yaml:"interval"`
+}

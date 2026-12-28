@@ -15,12 +15,14 @@ import (
 //   - the login round trip and the invitation link must stay reachable, else a
 //     refused account could never accept the invitation that lets it in;
 //   - the subscription feed carries its own token and is checked separately,
-//     because the account behind it is the owner, not the caller.
+//     because the account behind it is the owner, not the caller;
+//   - the rule lists are downloaded by the client itself (mihomo sends no
+//     cookie), so they are limited by address instead.
 func accessExempt(path string) bool {
 	if path == "/healthz" {
 		return true
 	}
-	for _, prefix := range []string{"/static/", "/auth/", "/invite/", "/s/"} {
+	for _, prefix := range []string{"/static/", "/auth/", "/invite/", "/s/", "/rules/"} {
 		if strings.HasPrefix(path, prefix) {
 			return true
 		}

@@ -224,6 +224,12 @@ type Server struct {
 	IP       string
 	Protocol string
 	NodeName string
+	// Role is the endpoint role: foreign or ru. The mihomo renderer splits the
+	// proxies by it, and the URI document is unaffected.
+	Role string
+	// Proxy is the same endpoint as a YAML client's proxy entry; nil for a
+	// protocol that client cannot carry (olcrtc).
+	Proxy map[string]any
 }
 
 // PublicFeed resolves a bearer token, records the fetching device and renders
@@ -394,12 +400,21 @@ func (s *Service) BuildFeed(ctx context.Context, sub *subscription.Subscription,
 		if client.URI == "" {
 			continue
 		}
+		proxy, err := protocol.ProxyOf(driver, protocol.Endpoint{
+			ID: ep.ID, Name: ep.Name, Protocol: ep.Protocol, Config: json.RawMessage(ep.Config),
+		}, protocol.Credential{Token: sub.Token, Secret: secret, Label: name})
+		if err != nil {
+			slog.WarnContext(ctx, "render mihomo proxy of endpoint", "endpoint", ep.ID, "error", err)
+			proxy = nil
+		}
 		feed.Servers = append(feed.Servers, Server{
 			URI:      withServerLabel(client.URI, ep.Protocol, name),
 			Name:     name,
 			IP:       firstNonEmpty(endpointPublicAddr(ep.Config), nodeAddr[ep.NodeID]),
 			Protocol: ep.Protocol,
 			NodeName: nodeNames[ep.NodeID],
+			Role:     endpoint.NormalizeRole(ep.Role),
+			Proxy:    proxy,
 		})
 	}
 	sort.SliceStable(feed.Servers, func(i, j int) bool {
@@ -533,6 +548,7 @@ func UAFamily(ua string) string {
 		{"sing-box", "sing-box"},
 		{"mihomo", "mihomo"},
 		{"clash", "clash"},
+		{"stash", "stash"},
 		{"curl", "curl"},
 		{"wget", "wget"},
 		{"mozilla", "browser"},

@@ -47,6 +47,9 @@ const (
 	ActionSubDelete      = "subscription.delete"
 	ActionTelegramLink   = "telegram.link"
 	ActionTelegramUnlink = "telegram.unlink"
+	// ActionRoutingUpdate records every change of the separate-tunneling
+	// configuration: profile, groups, rule sets and rules.
+	ActionRoutingUpdate = "routing.update"
 )
 
 // Add appends an entry.

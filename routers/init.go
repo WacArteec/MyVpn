@@ -19,6 +19,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
 	"git.cu3rd.ru/cu3rd/vpn/services/auth"
 	"git.cu3rd.ru/cu3rd/vpn/services/auth/access"
+	routingservice "git.cu3rd.ru/cu3rd/vpn/services/routing"
 	"git.cu3rd.ru/cu3rd/vpn/services/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/web"
 
@@ -44,6 +45,10 @@ type Handlers struct {
 	Access *access.Resolver
 	// Public limits anonymous callers of the subscription routes by address.
 	Public *ratelimit.Limiter
+	// Rules limits anonymous callers of the rule-list routes by address.
+	Rules *ratelimit.Limiter
+	// Routing fetches the remote rule lists in the background and on demand.
+	Routing *routingservice.Loader
 }
 
 // New builds the handler set. The Forgejo directory comes from the
@@ -64,7 +69,9 @@ func New(a *auth.Manager, subs *subscription.Service, renderer *web.Renderer, ke
 	}
 	return &Handlers{
 		Auth: a, Subs: subs, Render: renderer, Keyring: keyring, Access: resolver,
-		Public: ratelimit.New(PublicRequestLimit, PublicRequestWindow),
+		Public:  ratelimit.New(PublicRequestLimit, PublicRequestWindow),
+		Rules:   ratelimit.New(RulesRequestLimit, PublicRequestWindow),
+		Routing: routingservice.NewLoader(),
 	}
 }
 

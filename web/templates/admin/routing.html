@@ -1,0 +1,43 @@
+{{define "content"}}
+{{template "admin_nav" .}}
+<section class="page-head"><div><h1>Маршрутизация</h1></div>{{if .Profile}}<form method="post" action="/admin/routing/profile"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="{{if .Profile.Enabled}}off{{else}}on{{end}}"><button class="btn sm" type="submit">{{if .Profile.Enabled}}Выключить профиль{{else}}Включить профиль{{end}}</button></form>{{end}}</section>
+{{if .Profile}}{{if .Profile.Enabled}}<p class="small dim">Клиенты mihomo/clash получают YAML по ссылке подписки. Профиль: {{.Profile.Name}}.</p>{{else}}<p class="small dim"><span class="badge warn">Профиль выключен</span> — клиент получает YAML с одной группой и без правил разделения.</p>{{end}}{{end}}
+
+<section class="card"><div class="card-body"><div class="row between"><h2>Списки правил</h2></div>
+{{if .RuleSets}}<table class="table"><thead><tr><th>Slug</th><th>Группа</th><th>Интервал</th><th>Обновлён</th><th>Размер</th><th>Статус</th><th></th></tr></thead><tbody>
+{{range .RuleSets}}<tr>
+<td data-label="Slug"><span class="mono">{{.Slug}}</span><div class="small dim">{{.Behavior}} · {{.Format}}</div></td>
+<td data-label="Группа">{{.TargetGroup}}</td>
+<td data-label="Интервал" class="num">{{.IntervalS}} с</td>
+<td data-label="Обновлён">{{if .LastFetchUnix}}{{ago .LastFetchUnix}}{{else}}никогда{{end}}</td>
+<td data-label="Размер" class="num">{{bytes .SizeBytes}}</td>
+<td data-label="Статус">{{if eq .LastStatus "ok"}}<span class="badge on">скачан</span>{{else if eq .LastStatus "error"}}<span class="badge err">ошибка</span>{{else}}<span class="badge off plain">не скачан</span>{{end}}{{if .LastError}}<div class="small dim" title="{{.LastError}}">{{truncate .LastError 120}}</div>{{end}}</td>
+<td class="actions" data-label="Действия"><form method="post" action="/admin/routing/sets/{{.ID}}/refresh"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn sm" type="submit">Обновить</button></form><form method="post" action="/admin/routing/sets/{{.ID}}/delete" data-confirm="Удалить список и его правила?"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn danger sm" type="submit">Удалить</button></form></td>
+</tr>{{end}}</tbody></table>{{else}}<p class="dim">Списков пока нет.</p>{{end}}
+<form class="inline-form" method="post" action="/admin/routing/sets"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="field"><label for="set-slug">Slug</label><input class="input mono" id="set-slug" name="slug" maxlength="64" placeholder="youtube" required></div><div class="field"><label for="set-url">URL</label><input class="input mono" id="set-url" name="url" placeholder="https://…" required></div><div class="field"><label for="set-behavior">Behavior</label><select class="select" id="set-behavior" name="behavior">{{range .Behaviors}}<option value="{{.}}">{{.}}</option>{{end}}</select></div><div class="field"><label for="set-format">Format</label><select class="select" id="set-format" name="format">{{range .Formats}}<option value="{{.}}">{{.}}</option>{{end}}</select></div><div class="field"><label for="set-interval">Интервал, с</label><input class="input" id="set-interval" name="interval_s" inputmode="numeric" placeholder="43200"></div><div class="field"><label for="set-target">Группа</label><select class="select" id="set-target" name="target_group">{{range .Targets}}<option value="{{.}}">{{.}}</option>{{end}}</select></div><button class="btn" type="submit">Добавить список</button></form>
+</div></section>
+
+<section class="card"><div class="card-body"><h2>Правила</h2>
+{{if .Rules}}<table class="table"><thead><tr><th>Порядок</th><th>Тип</th><th>Payload</th><th>Группа</th><th></th></tr></thead><tbody>
+{{range .Rules}}<tr>
+<td data-label="Порядок" class="num">{{.Ordinal}}</td>
+<td data-label="Тип"><span class="mono">{{.Type}}</span></td>
+<td data-label="Payload"><span class="mono">{{truncate .Payload 60}}</span></td>
+<td data-label="Группа">{{.TargetGroup}}</td>
+<td class="actions" data-label="Действия"><form method="post" action="/admin/routing/rules/{{.ID}}/move"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="dir" value="up"><button class="btn sm" type="submit" {{if eq .Type "MATCH"}}disabled{{end}}>Вверх</button></form><form method="post" action="/admin/routing/rules/{{.ID}}/move"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="dir" value="down"><button class="btn sm" type="submit" {{if eq .Type "MATCH"}}disabled{{end}}>Вниз</button></form><form method="post" action="/admin/routing/rules/{{.ID}}/delete" data-confirm="Удалить правило?"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn danger sm" type="submit">Удалить</button></form></td>
+</tr>{{end}}</tbody></table>{{else}}<p class="dim">Правил пока нет.</p>{{end}}
+<form class="inline-form" method="post" action="/admin/routing/rules"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="field"><label for="rule-type">Тип</label><select class="select" id="rule-type" name="type">{{range .Types}}<option value="{{.}}">{{.}}</option>{{end}}</select></div><div class="field"><label for="rule-payload">Payload</label><input class="input mono" id="rule-payload" name="payload" placeholder="RULE-SET: slug, иначе значение"></div><div class="field"><label for="rule-target">Группа</label><select class="select" id="rule-target" name="target_group">{{range .Targets}}<option value="{{.}}">{{.}}</option>{{end}}</select></div><button class="btn" type="submit">Добавить правило</button></form>
+</div></section>
+
+<section class="card"><div class="card-body"><h2>Группы</h2>
+{{if .Groups}}<table class="table"><thead><tr><th>Название</th><th>Тип</th><th>Участники</th><th>Скрыта</th><th></th></tr></thead><tbody>
+{{range .Groups}}<tr>
+<td data-label="Название">{{.Name}}{{if .Empty}} <span class="badge warn">пусто: нет выходов</span>{{end}}</td>
+<td data-label="Тип">{{.Kind}}</td>
+<td data-label="Участники"><span class="mono small">{{.MembersText}}</span></td>
+<td data-label="Скрыта">{{if .Hidden}}<span class="badge off plain">да</span>{{else}}нет{{end}}{{if .TestURL}}<div class="small dim">url: {{truncate .TestURL 60}} · {{.IntervalS}} с</div>{{end}}</td>
+<td class="actions" data-label="Действия"><form method="post" action="/admin/routing/groups/{{.ID}}/delete" data-confirm="Удалить группу?"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn danger sm" type="submit">Удалить</button></form></td>
+</tr>{{end}}</tbody></table>{{else}}<p class="dim">Групп пока нет.</p>{{end}}
+<form class="inline-form" method="post" action="/admin/routing/groups"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="field"><label for="group-name">Название</label><input class="input" id="group-name" name="name" maxlength="64" required></div><div class="field"><label for="group-kind">Тип</label><select class="select" id="group-kind" name="kind">{{range .Kinds}}<option value="{{.}}">{{.}}</option>{{end}}</select></div><div class="field"><label for="group-members">Участники (по одному в строке)</label><textarea class="input mono" id="group-members" name="members" rows="3" placeholder="{{"{{foreign}}"}}&#10;YouTube"></textarea></div><div class="field"><label for="group-url">test url</label><input class="input mono" id="group-url" name="test_url" placeholder="https://www.gstatic.com/generate_204"></div><div class="field"><label for="group-interval">Интервал, с</label><input class="input" id="group-interval" name="interval_s" inputmode="numeric" placeholder="300"></div><label class="check-row"><input type="checkbox" name="hidden"> Скрыть из интерфейса</label><button class="btn" type="submit">Добавить группу</button></form>
+</div></section>
+{{end}}
