@@ -47,6 +47,20 @@ const (
 	shortIDHexLen = 16
 )
 
+// Security modes of the inbound. reality is the historical one: the engine
+// terminates a TLS handshake disguised as somebody else's site and needs no
+// port of its own beyond the one it holds. none means TLS is terminated in
+// front of the engine (Traefik by SNI), and the engine accepts the already
+// decrypted stream: that is the only shape a RU exit can take on a host whose
+// only open port is 443, shared with the web server.
+const (
+	SecurityReality = "reality"
+	SecurityNone    = "none"
+)
+
+// securities lists the accepted values of Config.Security.
+var securities = map[string]bool{SecurityReality: true, SecurityNone: true}
+
 // flows are the VLESS flow control values xray understands. Empty means no
 // flow at all, which works but loses the direct-copy fast path.
 var flows = map[string]bool{"": true, DefaultFlow: true}
@@ -85,12 +99,35 @@ type Config struct {
 	// listen address stays a wildcard and the client's host comes from here.
 	// Empty means: the SNI, which resolves to a cluster address.
 	PublicHost string `json:"public_host"`
+	// PublicPort is the port clients dial when it differs from the listening
+	// one: behind a TLS terminator the engine listens inside the pod while the
+	// client connects to 443. Zero means: the listening port.
+	PublicPort int `json:"public_port"`
+	// Security is how the inbound is protected: reality (default) or none, when
+	// TLS is terminated in front of the engine.
+	Security string `json:"security"`
 }
 
 // withDefaults fills the optional fields.
 func (c *Config) withDefaults() {
 	if c.Port == 0 {
 		c.Port = DefaultPort
+	}
+	if c.PublicPort == 0 {
+		c.PublicPort = c.Port
+	}
+	if c.Security == "" {
+		c.Security = SecurityReality
+	}
+	if c.Security == SecurityNone {
+		// SNI у такого эндпоинта — не маскировка, а имя, по которому прокси
+		// разводит TLS: дефолт cu3rd.ru тут был бы чужой дверью, поэтому поле
+		// обязательное (проверяется в ValidateConfig).
+		// Без Reality нет и Vision: flow — часть маскировки под TLS, а тут TLS
+		// терминирует прокси и xray видит уже расшифрованный поток. Клиент с
+		// flow=xtls-rprx-vision на таком inbound получит обрыв.
+		c.Flow = ""
+		return
 	}
 	if c.SNI == "" {
 		c.SNI = DefaultSNI
@@ -123,8 +160,30 @@ func (Driver) ValidateConfig(raw json.RawMessage) error {
 	if c.Port < 1 || c.Port > 65535 {
 		return fmt.Errorf("port %d is not a TCP port", c.Port)
 	}
+	if c.PublicPort < 1 || c.PublicPort > 65535 {
+		return fmt.Errorf("public_port %d is not a TCP port", c.PublicPort)
+	}
+	if !securities[c.Security] {
+		return fmt.Errorf("unknown security %q", c.Security)
+	}
 	if err := validateHost(c.SNI, "sni"); err != nil {
 		return err
+	}
+	if c.Security == SecurityNone {
+		// Reality-полей у такого эндпоинта нет: TLS терминирует прокси перед
+		// движком, ключи и short id не нужны, flow запрещён.
+		if c.Flow != "" {
+			return fmt.Errorf("flow %q requires reality", c.Flow)
+		}
+		if c.Dest != "" {
+			if host, port, splitErr := net.SplitHostPort(c.Dest); splitErr != nil || host == "" || port == "" {
+				return fmt.Errorf("dest must be host:port, got %q", c.Dest)
+			}
+		}
+		if c.PublicHost != "" {
+			return validateHost(c.PublicHost, "public_host")
+		}
+		return nil
 	}
 	if host, port, splitErr := net.SplitHostPort(c.Dest); splitErr != nil || host == "" || port == "" {
 		return fmt.Errorf("dest must be host:port, got %q", c.Dest)
@@ -183,6 +242,13 @@ func (d Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol
 	if err != nil {
 		return protocol.Client{}, err
 	}
+	if c.Security == SecurityNone {
+		// RU-выход в URI-фид не попадает: он живёт только в mihomo-маршрутизации
+		// (там у него роль ru), а обычная ссылка vless:// не выражает «TLS
+		// терминирует прокси». Пустой URI — признак «не для импорта»: рендер
+		// подписки такие эндпоинты пропускает, а не превращает в битую строку.
+		return protocol.Client{}, nil
+	}
 	if len(c.ShortIDs) == 0 {
 		return protocol.Client{}, fmt.Errorf("endpoint has no short id: clients cannot complete the handshake")
 	}
@@ -204,7 +270,7 @@ func (d Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol
 	// type — то, что ожидают клиенты, читающие URI как есть (ghostlane в том
 	// числе).
 	uri := fmt.Sprintf("vless://%s@%s?encryption=none&flow=%s&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&type=tcp#%s",
-		uuid, net.JoinHostPort(host, strconv.Itoa(c.Port)), c.Flow, c.SNI, c.Fingerprint,
+		uuid, net.JoinHostPort(host, strconv.Itoa(c.PublicPort)), c.Flow, c.SNI, c.Fingerprint,
 		c.PublicKey, shortID, uriLabel(label))
 	body, err := json.MarshalIndent(clientConfig{
 		Log: logConfig{Loglevel: "warning"},
@@ -241,11 +307,13 @@ func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 	if err != nil {
 		return protocol.ServerSpec{}, err
 	}
-	if _, err := decodeKey(c.PrivateKey); err != nil {
-		return protocol.ServerSpec{}, fmt.Errorf("private_key: %w", err)
-	}
-	if len(c.ShortIDs) == 0 {
-		return protocol.ServerSpec{}, fmt.Errorf("at least one short id is required")
+	if c.Security == SecurityReality {
+		if _, err := decodeKey(c.PrivateKey); err != nil {
+			return protocol.ServerSpec{}, fmt.Errorf("private_key: %w", err)
+		}
+		if len(c.ShortIDs) == 0 {
+			return protocol.ServerSpec{}, fmt.Errorf("at least one short id is required")
+		}
 	}
 	clients := make([]serverClient, 0, len(creds))
 	for _, cred := range creds {
@@ -263,6 +331,16 @@ func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 	if statsAddr == "" {
 		statsAddr = nodeapi.StatsAddrPlaceholder
 	}
+	// security: none — поток уже расшифрован прокси перед подом: TLS-блоков и
+	// Reality-настроек в конфиге нет вообще, иначе xray потребует сертификат
+	// или ключи, которых у такого эндпоинта нет.
+	stream := &serverStream{Network: "tcp", Security: c.Security}
+	if c.Security == SecurityReality {
+		stream.RealitySettings = &realityServer{
+			Show: false, Dest: c.Dest, ServerNames: []string{c.SNI},
+			PrivateKey: c.PrivateKey, ShortIDs: c.ShortIDs,
+		}
+	}
 	config := serverConfig{
 		Log:   logConfig{Loglevel: "warning"},
 		API:   apiConfig{Tag: apiTag, Services: []string{"StatsService"}},
@@ -272,20 +350,13 @@ func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 			StatsUserUplink: true, StatsUserDownlink: true,
 		}},
 		Inbounds: []inbound{{
-			Tag:      inboundTag,
-			Listen:   "0.0.0.0",
-			Port:     c.Port,
-			Protocol: "vless",
-			Settings: serverSettings{Clients: clients, Decryption: "none"},
-			StreamSettings: &serverStream{
-				Network:  "tcp",
-				Security: "reality",
-				RealitySettings: &realityServer{
-					Show: false, Dest: c.Dest, ServerNames: []string{c.SNI},
-					PrivateKey: c.PrivateKey, ShortIDs: c.ShortIDs,
-				},
-			},
-			Sniffing: &sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}},
+			Tag:            inboundTag,
+			Listen:         "0.0.0.0",
+			Port:           c.Port,
+			Protocol:       "vless",
+			Settings:       serverSettings{Clients: clients, Decryption: "none"},
+			StreamSettings: stream,
+			Sniffing:       &sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}},
 		}, {
 			Tag:    apiTag,
 			Listen: StatsListen,

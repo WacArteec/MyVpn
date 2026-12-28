@@ -26,6 +26,10 @@ const (
 		`"short_ids":["0123456789abcdef","ab"],"flow":"xtls-rprx-vision","fingerprint":"chrome",` +
 		`"public_host":"109.120.137.209"}`
 	testUUID = "b2c1f0a4-1111-4a4a-8b8b-000000000001"
+	// RU-выход: TLS терминирует Traefik по SNI ru.vpn.cu3rd.ru, xray слушает
+	// расшифрованный поток на порту пода. Ключей Reality и short id тут нет.
+	testEndpointNone = `{"security":"none","port":8080,"sni":"ru.vpn.cu3rd.ru",` +
+		`"public_host":"95.165.87.112","public_port":443}`
 )
 
 func endpoint(t *testing.T, raw string) protocol.Endpoint {
@@ -186,13 +190,22 @@ func TestConfigsAcceptedByXray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Client: %v", err)
 	}
-	spec, err := Driver{}.Server(endpoint(t, testEndpoint), []protocol.Credential{{Token: "t", Secret: testUUID}}, protocol.ServerOptions{})
+	noneSpec, err := Driver{}.Server(endpoint(t, testEndpointNone), []protocol.Credential{{Token: "t", Secret: testUUID}}, protocol.ServerOptions{})
+	if err != nil {
+		t.Fatalf("Server(none): %v", err)
+	}
+	realitySpec, err := Driver{}.Server(endpoint(t, testEndpoint), []protocol.Credential{{Token: "t", Secret: testUUID}}, protocol.ServerOptions{})
 	if err != nil {
 		t.Fatalf("Server: %v", err)
 	}
-	server := strings.ReplaceAll(spec.ConfigBody, nodeapi.StatsPortPlaceholder, "10085")
-	server = strings.ReplaceAll(server, nodeapi.StatsAddrPlaceholder, "127.0.0.1:10085")
-	for name, body := range map[string]string{"client": client.ConfigBody, "server": server} {
+	configs := map[string]string{
+		"client": client.ConfigBody,
+		"server": withStats(realitySpec.ConfigBody, "10085"),
+		// RU-выход: тот же xray, но без TLS и Reality — проверяем, что 26.12
+		// принимает vless inbound с security none без сертификатов.
+		"server-none": withStats(noneSpec.ConfigBody, "10086"),
+	}
+	for name, body := range configs {
 		path := filepath.Join(t.TempDir(), name+".json")
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatalf("write %s config: %v", name, err)
@@ -202,6 +215,12 @@ func TestConfigsAcceptedByXray(t *testing.T) {
 			t.Fatalf("%s config rejected: %v\n%s\n%s", name, err, out, body)
 		}
 	}
+}
+
+// withStats подставляет реальный порт статистики вместо плейсхолдера узла.
+func withStats(body, port string) string {
+	body = strings.ReplaceAll(body, nodeapi.StatsPortPlaceholder, port)
+	return strings.ReplaceAll(body, nodeapi.StatsAddrPlaceholder, StatsListen+":"+port)
 }
 
 func TestClientRejectsNonUUIDSecret(t *testing.T) {
@@ -329,6 +348,11 @@ func TestValidateConfig(t *testing.T) {
 		{name: "публичный хост с портом", raw: `{"public_host":"1.2.3.4:8443",` + keys + `,"short_ids":["01"]}`, wantErr: true},
 		{name: "неизвестное поле", raw: `{"reality":true,` + keys + `,"short_ids":["01"]}`, wantErr: true},
 		{name: "пустой конфиг", raw: ``, wantErr: true},
+		{name: "none без ключей", raw: testEndpointNone},
+		{name: "none с flow", raw: `{"security":"none","flow":"xtls-rprx-vision"}`, wantErr: true},
+		{name: "неизвестный security", raw: `{"security":"tls"}`, wantErr: true},
+		{name: "public_port вне диапазона", raw: `{"security":"none","public_port":70000}`, wantErr: true},
+		{name: "none без sni", raw: `{"security":"none","sni":""}`, wantErr: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -417,5 +441,97 @@ func TestGenerateKeyPair(t *testing.T) {
 	}
 	if other == privateKey {
 		t.Fatal("two generations produced the same private key")
+	}
+}
+
+// RU-выход не рендерит vless:// ссылку: TLS терминирует прокси перед движком,
+// и обычный URI такой транспорт не описывает. Пустой URI — штатный признак
+// «нет для импорта», рендер подписки его пропускает.
+func TestClientForNoneEndpointIsNotImportable(t *testing.T) {
+	client, err := Driver{}.Client(endpoint(t, testEndpointNone), protocol.Credential{Secret: testUUID, Label: "altu"})
+	if err != nil {
+		t.Fatalf("Client: %v", err)
+	}
+	if client.URI != "" || client.ConfigBody != "" || client.ConfigName != "" {
+		t.Errorf("client = %+v, want an empty import for a none-security endpoint", client)
+	}
+}
+
+func TestServerNoneModeHasNoTLS(t *testing.T) {
+	creds := []protocol.Credential{
+		{Token: "tok_1", Secret: testUUID, Label: "a"},
+		{Token: "tok_2", Secret: "b2c1f0a4-1111-4a4a-8b8b-000000000002", Label: "b"},
+	}
+	for _, test := range []struct {
+		name  string
+		creds []protocol.Credential
+	}{
+		{name: "два клиента", creds: creds},
+		{name: "пустой список", creds: nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spec, err := Driver{}.Server(endpoint(t, testEndpointNone), test.creds, protocol.ServerOptions{})
+			if err != nil {
+				t.Fatalf("Server: %v", err)
+			}
+			body := strings.ReplaceAll(spec.ConfigBody, nodeapi.StatsPortPlaceholder, "45678")
+			var config map[string]any
+			if err := json.Unmarshal([]byte(body), &config); err != nil {
+				t.Fatalf("config is not valid JSON: %v\n%s", err, body)
+			}
+			inbounds := config["inbounds"].([]any)
+			if len(inbounds) != 2 {
+				t.Fatalf("inbounds = %d, want the vless inbound and the api inbound", len(inbounds))
+			}
+			inbound := inbounds[0].(map[string]any)
+			if port := inbound["port"].(float64); port != 8080 {
+				t.Errorf("port = %v, want the configured 8080", port)
+			}
+			settings := inbound["settings"].(map[string]any)
+			if settings["decryption"] != "none" {
+				t.Errorf("decryption = %v, want none", settings["decryption"])
+			}
+			clients := settings["clients"].([]any)
+			if len(clients) != len(test.creds) {
+				t.Fatalf("clients = %d, want %d", len(clients), len(test.creds))
+			}
+			for i, client := range clients {
+				entry := client.(map[string]any)
+				// omitempty: пустой flow в JSON отсутствует, а не равен "".
+				if flow, present := entry["flow"]; present && flow != "" {
+					t.Errorf("client %d flow = %v, want empty without reality", i, flow)
+				}
+				if entry["email"] != test.creds[i].Secret || entry["id"] != test.creds[i].Secret {
+					t.Errorf("client %d = %v, want id and email equal to the UUID", i, entry)
+				}
+			}
+			stream := inbound["streamSettings"].(map[string]any)
+			if stream["security"] != "none" {
+				t.Errorf("security = %v, want none", stream["security"])
+			}
+			for _, forbidden := range []string{"realitySettings", "tlsSettings"} {
+				if _, ok := stream[forbidden]; ok {
+					t.Errorf("stream settings carry %q, want no TLS blocks at all", forbidden)
+				}
+			}
+			if strings.Contains(body, "reality") || strings.Contains(body, "xtls-rprx-vision") {
+				t.Errorf("config mentions reality or vision:\n%s", body)
+			}
+		})
+	}
+}
+
+// Reality-конфиг не изменился ни на байт: режим добавился рядом, а не вместо.
+func TestServerRealityMatchesGolden(t *testing.T) {
+	golden, err := os.ReadFile(filepath.Join("testdata", "reality-server.json"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	spec, err := Driver{}.Server(endpoint(t, testEndpoint), []protocol.Credential{{Secret: testUUID}}, protocol.ServerOptions{})
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	if want := strings.TrimSpace(string(golden)); spec.ConfigBody != want {
+		t.Errorf("reality server config changed:\n got %s\nwant %s", spec.ConfigBody, want)
 	}
 }
