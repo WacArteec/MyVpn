@@ -24,6 +24,7 @@ var migrations = []migration{
 	{"record endpoint engine state", v4EndpointState},
 	{"one subscription per account with devices", v5UserSubscriptionAndDevices},
 	{"routing profiles, lists, rules and endpoint roles", v6Routing},
+	{"reverse VLESS links and encrypted upstream policies", v7Cascade},
 }
 
 // Version stores the current schema version.

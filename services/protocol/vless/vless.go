@@ -365,6 +365,10 @@ func (d Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.
 
 // Server implements protocol.Driver.
 func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions) (protocol.ServerSpec, error) {
+	return d.server(ep, creds, opts, "")
+}
+
+func (d Driver) server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions, reverseID string) (protocol.ServerSpec, error) {
 	c, err := parseConfig(ep.Config)
 	if err != nil {
 		return protocol.ServerSpec{}, err
@@ -388,6 +392,9 @@ func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 			return protocol.ServerSpec{}, fmt.Errorf("credential %q is not a UUID: %w", cred.Label, err)
 		}
 		clients = append(clients, serverClient{ID: uuid, Flow: c.Flow, Email: uuid})
+	}
+	if reverseID != "" {
+		clients = append(clients, serverClient{ID: reverseID, Reverse: &reverseTag{Tag: "to-nl"}})
 	}
 	statsAddr := opts.StatsAddr
 	if statsAddr == "" {
@@ -433,6 +440,10 @@ func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 		Routing: routingConfig{Rules: []routingRule{{
 			Type: "field", InboundTag: []string{apiTag}, OutboundTag: apiTag,
 		}}},
+	}
+	if reverseID != "" {
+		config.Outbounds = []outbound{{Protocol: "blackhole", Tag: "block"}}
+		config.Routing.Rules = append(config.Routing.Rules, routingRule{Type: "field", InboundTag: []string{inboundTag}, OutboundTag: "to-nl"})
 	}
 	body, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
@@ -654,9 +665,10 @@ type inbound struct {
 // serverClient is one credential the inbound accepts. xray keys its traffic
 // counters by email, so the email is the credential's UUID.
 type serverClient struct {
-	ID    string `json:"id"`
-	Flow  string `json:"flow,omitempty"`
-	Email string `json:"email"`
+	Reverse *reverseTag `json:"reverse,omitempty"`
+	ID      string      `json:"id"`
+	Flow    string      `json:"flow,omitempty"`
+	Email   string      `json:"email,omitempty"`
 }
 
 type serverSettings struct {

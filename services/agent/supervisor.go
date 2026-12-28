@@ -377,7 +377,7 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 	// каждый цикл опроса панели заново сбрасывал бы счётчик — то есть вечный
 	// цикл рестартов без единой полезной секунды. Ждём появления подписки:
 	// её приход меняет тело конфигурации, и applyEndpoint сам позовёт старт.
-	if engineNeedsCredentials(endpoint.cfg.Engine) && len(endpoint.cfg.Credentials) == 0 {
+	if engineNeedsCredentials(endpoint.cfg.Engine) && len(endpoint.cfg.Credentials) == 0 && !(endpoint.cfg.ReverseExit && endpoint.cfg.Engine == "xray") {
 		endpoint.state = nodeapi.StateStopped
 		endpoint.err = ""
 		endpoint.link = false

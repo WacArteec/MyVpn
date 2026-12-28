@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/cascade"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 )
 
@@ -127,6 +128,11 @@ func ListByNode(ctx context.Context, nodeID int64) ([]*Endpoint, error) {
 
 // Update replaces the mutable fields of an endpoint.
 func Update(ctx context.Context, id int64, name, protocol, config string) error {
+	if protocol != "vless" {
+		if err := requireStandalone(ctx, id); err != nil {
+			return err
+		}
+	}
 	_, err := db.GetEngine(ctx).ID(id).Cols("name", "protocol", "config", "updated_unix").
 		Update(&Endpoint{Name: name, Protocol: protocol, Config: config, UpdatedUnix: time.Now().Unix()})
 	return err
@@ -134,6 +140,11 @@ func Update(ctx context.Context, id int64, name, protocol, config string) error 
 
 // SetRole moves an endpoint between the foreign and the RU exits.
 func SetRole(ctx context.Context, id int64, role string) error {
+	if role == RoleRU {
+		if err := requireStandalone(ctx, id); err != nil {
+			return err
+		}
+	}
 	if !ValidRole(role) {
 		return fmt.Errorf("role %q is not one of foreign/ru: %w", role, db.ErrInvalidArgument)
 	}
@@ -185,6 +196,20 @@ func ForgetState(ctx context.Context, nodeID int64) error {
 // Delete removes an endpoint. Subscriptions are per account now, not per
 // endpoint, so deleting one endpoint must not touch an account credential.
 func Delete(ctx context.Context, id int64) error {
+	if err := requireStandalone(ctx, id); err != nil {
+		return err
+	}
 	_, err := db.GetEngine(ctx).ID(id).Delete(new(Endpoint))
 	return err
+}
+
+func requireStandalone(ctx context.Context, id int64) error {
+	l, err := cascade.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if l != nil {
+		return fmt.Errorf("сначала удалите каскад: %w", db.ErrInvalidArgument)
+	}
+	return nil
 }

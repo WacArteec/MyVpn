@@ -124,6 +124,10 @@ func (h *Handlers) nodeConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		config.Endpoints = append(config.Endpoints, rendered)
 	}
+	if err := h.appendExits(ctx, owner.ID, &config); err != nil {
+		nodeServerError(w, r, "render cascade", err)
+		return
+	}
 	writeNodeJSON(w, http.StatusOK, config)
 }
 
@@ -145,9 +149,9 @@ func (h *Handlers) nodeEndpointConfig(ctx context.Context, ep *endpoint.Endpoint
 	if err != nil {
 		return nodeapi.EndpointConfig{}, err
 	}
-	spec, err := driver.Server(protocol.Endpoint{
+	spec, err := h.entrySpec(ctx, driver, protocol.Endpoint{
 		ID: ep.ID, Name: ep.Name, Protocol: ep.Protocol, Config: json.RawMessage(ep.Config),
-	}, creds.Server, protocol.ServerOptions{})
+	}, creds.Server)
 	if err != nil {
 		return nodeapi.EndpointConfig{}, fmt.Errorf("render endpoint %d: %w", ep.ID, err)
 	}

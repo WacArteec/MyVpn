@@ -60,6 +60,8 @@ func mountAdmin(h *Handlers, r chi.Router) {
 	r.Post("/admin/nodes", h.requireSuperadmin(h.adminCreateNode))
 	r.Post("/admin/nodes/{id}/delete", h.requireSuperadmin(h.adminDeleteNode))
 	r.Get("/admin/endpoints", h.requireAdmin(h.adminEndpoints))
+	r.Get("/admin/endpoints/{id}/cascade", h.requireSuperadmin(h.adminCascade))
+	r.Post("/admin/endpoints/{id}/cascade", h.requireSuperadmin(h.adminCascade))
 	r.Get("/admin/endpoints/new", h.requireAdmin(h.adminNewEndpoint))
 	r.Post("/admin/endpoints", h.requireAdmin(h.adminCreateEndpoint))
 	r.Get("/admin/endpoints/{id}", h.requireAdmin(h.adminEditEndpoint))

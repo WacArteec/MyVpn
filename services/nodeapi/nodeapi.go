@@ -53,13 +53,14 @@ type Config struct {
 
 // EndpointConfig is one engine instance the agent must supervise.
 type EndpointConfig struct {
-	ID         int64    `json:"id"`
-	Name       string   `json:"name"`
-	Protocol   string   `json:"protocol"`
-	Engine     string   `json:"engine"`
-	ConfigName string   `json:"config_name"`
-	ConfigBody string   `json:"config_body"`
-	KeysFile   []string `json:"keys_file,omitempty"`
+	ReverseExit bool     `json:"reverse_exit,omitempty"`
+	ID          int64    `json:"id"`
+	Name        string   `json:"name"`
+	Protocol    string   `json:"protocol"`
+	Engine      string   `json:"engine"`
+	ConfigName  string   `json:"config_name"`
+	ConfigBody  string   `json:"config_body"`
+	KeysFile    []string `json:"keys_file,omitempty"`
 	// TLSNames asks the agent to mint a self-signed pair carrying these names;
 	// empty means the engine brings its own certificate.
 	TLSNames   []string `json:"tls_names,omitempty"`

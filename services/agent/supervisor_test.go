@@ -393,3 +393,18 @@ func readPID(t *testing.T, dir string) int {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestReverseExitWithoutSubscriptions(t *testing.T) {
+	newMarkerDir(t)
+	dir := t.TempDir()
+	writeLoopEngine(t, filepath.Join(dir, "xray"))
+	sup := newSupervisor(t.TempDir(), dir, slog.New(&logRecords{}))
+	t.Cleanup(func() { sup.stopAll(context.Background()) })
+	cfg := nodeapi.EndpointConfig{ID: 5, Engine: "xray", ConfigName: "x.json", ConfigBody: "{}"}
+	sup.applyConfig(configOf(cfg))
+	require.Equal(t, nodeapi.StateStopped, sup.states()[0].State)
+	cfg.ReverseExit = true
+	cfg.ConfigBody = "{ }"
+	sup.applyConfig(configOf(cfg))
+	require.Equal(t, nodeapi.StateRunning, sup.states()[0].State)
+}

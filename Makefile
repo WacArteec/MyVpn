@@ -170,4 +170,8 @@ test-e2e:
 	sh tests/e2e/cascade.sh
 
 test-docker:
-	docker run --rm -v "$(CURDIR):/src:ro" -w /src -v myvpn-mod:/go/pkg/mod -v myvpn-cache:/root/.cache/go golang:1.26-alpine go test ./...
+	docker run --rm -v "$(CURDIR):/src:ro" -w /src -v myvpn-mod:/go/pkg/mod -v myvpn-cache:/root/.cache/go-build golang:1.26-alpine go test ./...
+
+.PHONY: test-cascade
+test-cascade:
+	sh tests/e2e/panel.sh

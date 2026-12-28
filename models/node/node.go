@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/cascade"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 )
 
@@ -112,10 +113,17 @@ func MarkOffline(ctx context.Context, staleBefore int64) (int64, error) {
 // Delete removes a node together with its endpoints.
 func Delete(ctx context.Context, id int64) error {
 	return db.WithTx(ctx, func(ctx context.Context) error {
+		linked, err := db.GetEngine(ctx).Where("exit_id = ? OR entry_id IN (SELECT id FROM endpoints WHERE node_id = ?)", id, id).Exist(new(cascade.Link))
+		if err != nil {
+			return err
+		}
+		if linked {
+			return fmt.Errorf("сначала удалите каскад: %w", db.ErrInvalidArgument)
+		}
 		if _, err := db.GetEngine(ctx).Where("node_id = ?", id).Delete(new(endpointRef)); err != nil {
 			return err
 		}
-		_, err := db.GetEngine(ctx).ID(id).Delete(new(Node))
+		_, err = db.GetEngine(ctx).ID(id).Delete(new(Node))
 		return err
 	})
 }

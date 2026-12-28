@@ -1,0 +1,18 @@
+services:
+  client:
+    volumes: ["${MYVPN_TMP:?}/client.json:/lab.json:ro"]
+  ru:
+    volumes: ["${MYVPN_TMP:?}/ru.json:/lab.json:ro"]
+  nl:
+    volumes: ["${MYVPN_TMP:?}/nl.json:/lab.json:ro"]
+  isp:
+    volumes: ["${MYVPN_TMP:?}/isp.json:/lab.json:ro"]
+  site:
+    image: python:3.13-alpine
+    command: ["python", "/site.py"]
+    volumes:
+      - ./site.py:/site.py:ro
+      - ${MYVPN_TMP:?}/tls.pem:/tls.pem:ro
+    networks:
+      access:
+        aliases: [site.test]
