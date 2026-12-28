@@ -77,3 +77,27 @@ jobs:
           tag: ${{ github.sha }}
           secrets-json: ${{ toJSON(secrets) }}
           variables-json: ${{ toJSON(vars) }}
+      # Каждый узел — отдельное приложение GitOps: без своего шага новый узел
+      # остаётся на разовом снимке и следующий релиз его не обновит. Все четыре
+      # шага несут один github.sha, поэтому тег в deployments/vpn/prod едет
+      # одним прогоном.
+      - name: Propose node-nxs deployment
+        if: always()
+        uses: https://git.cu3rd.ru/cu3rd/self-service/actions/deploy@master
+        with:
+          project: vpn
+          environment: prod
+          app: node-nxs
+          tag: ${{ github.sha }}
+          secrets-json: ${{ toJSON(secrets) }}
+          variables-json: ${{ toJSON(vars) }}
+      - name: Propose node-xgrm deployment
+        if: always()
+        uses: https://git.cu3rd.ru/cu3rd/self-service/actions/deploy@master
+        with:
+          project: vpn
+          environment: prod
+          app: node-xgrm
+          tag: ${{ github.sha }}
+          secrets-json: ${{ toJSON(secrets) }}
+          variables-json: ${{ toJSON(vars) }}

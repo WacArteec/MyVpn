@@ -15,6 +15,7 @@ import (
 
 	"git.cu3rd.ru/cu3rd/vpn/models/audit"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	devicemodel "git.cu3rd.ru/cu3rd/vpn/models/device"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/invite"
 	"git.cu3rd.ru/cu3rd/vpn/models/kv"
@@ -65,6 +66,7 @@ func mountAdmin(h *Handlers, r chi.Router) {
 	r.Post("/admin/endpoints/{id}/delete", h.requireSuperadmin(h.adminDeleteEndpoint))
 	r.Get("/admin/subscriptions", h.requireAdmin(h.adminSubscriptions))
 	r.Post("/admin/subscriptions/{id}/toggle", h.requireAdmin(h.adminToggleSubscription))
+	r.Post("/admin/subscriptions/{id}/rotate", h.requireAdmin(h.adminRotateSubscription))
 	r.Get("/admin/audit", h.requireAdmin(h.adminAudit))
 	r.Get("/admin/settings", h.requireAdmin(h.adminSettings))
 	r.Post("/admin/settings", h.requireSuperadmin(h.adminSaveSettings))
@@ -127,12 +129,12 @@ func (h *Handlers) adminDashboard(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, fmt.Errorf("count users: %w", err))
 		return
 	}
-	devices, err := db.GetEngine(ctx).Count(new(submodel.Subscription))
+	devices, err := db.GetEngine(ctx).Count(new(devicemodel.Device))
 	if err != nil {
-		h.adminError(w, r, fmt.Errorf("count subscriptions: %w", err))
+		h.adminError(w, r, fmt.Errorf("count devices: %w", err))
 		return
 	}
-	online, err := db.GetEngine(ctx).Where("enabled = ? AND last_seen_unix >= ?", true, subsvc.OnlineSince()).Count(new(submodel.Subscription))
+	online, err := db.GetEngine(ctx).Where("last_seen_unix >= ?", subsvc.OnlineSince()).Count(new(devicemodel.Device))
 	if err != nil {
 		h.adminError(w, r, fmt.Errorf("count online subscriptions: %w", err))
 		return
@@ -253,12 +255,8 @@ func (h *Handlers) adminSessionRows(ctx context.Context, sessions []*usage.Sessi
 		if err != nil {
 			return nil, fmt.Errorf("load user %d: %w", sub.UserID, err)
 		}
-		ep, err := endpoint.GetByID(ctx, sub.EndpointID)
-		if err != nil {
-			return nil, fmt.Errorf("load endpoint %d: %w", sub.EndpointID, err)
-		}
 		rows = append(rows, adminSessionRow{
-			User: u.Display(), Device: sub.Label, Protocol: ep.Protocol,
+			User: u.Display(), Device: sub.DeviceName(), Protocol: "—",
 			Started: session.StartedUnix, Duration: maxInt64(0, session.LastUnix-session.StartedUnix),
 			Traffic: session.Up + session.Down, LastSeen: session.LastUnix, Remote: session.Remote,
 		})
@@ -1201,7 +1199,26 @@ func (h *Handlers) adminToggleSubscription(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionSubToggle, fmt.Sprintf("subscription:%d", id), "enabled="+strconv.FormatBool(enabled))
-	redirectTo(w, r, "/admin/subscriptions", "Состояние устройства изменено")
+	redirectTo(w, r, "/admin/subscriptions", "Состояние подписки изменено")
+}
+
+// adminRotateSubscription reissues the token of an account subscription. The
+// old URL stops working at once; the devices that used it are forgotten.
+func (h *Handlers) adminRotateSubscription(w http.ResponseWriter, r *http.Request) {
+	if !h.checkCSRF(w, r) {
+		return
+	}
+	id, err := adminPositiveID(chi.URLParam(r, "id"))
+	if err != nil {
+		h.fail(w, r, http.StatusBadRequest, "Некорректная подписка")
+		return
+	}
+	if _, err := h.Subs.Rotate(r.Context(), actor(r), id); err != nil {
+		h.adminError(w, r, fmt.Errorf("rotate subscription %d: %w", id, err))
+		return
+	}
+	h.audit(r.Context(), r, audit.ActionSubRotate, fmt.Sprintf("subscription:%d", id), "")
+	redirectTo(w, r, "/admin/subscriptions", "Ссылка подписки перевыпущена")
 }
 
 type adminAuditData struct {
@@ -1228,7 +1245,6 @@ type adminSettingsData struct {
 	RegistrationOpen   bool
 	TelegramTokenSet   bool
 	TelegramBotName    string
-	MaxSubscriptions   int64
 	DefaultInviteHours int64
 }
 
@@ -1245,7 +1261,6 @@ func (h *Handlers) adminSettingsData(w http.ResponseWriter, r *http.Request) adm
 		RegistrationOpen:   kv.GetBool(ctx, kv.KeyRegistrationOpen, true),
 		TelegramTokenSet:   token != "",
 		TelegramBotName:    kv.Get(ctx, kv.KeyTelegramBotName, ""),
-		MaxSubscriptions:   kv.GetInt(ctx, kv.KeyMaxSubsPerUser, subsvc.DefaultMaxPerUser),
 		DefaultInviteHours: kv.GetInt(ctx, kv.KeyDefaultInviteHours, 72),
 	}
 }
@@ -1272,11 +1287,6 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		h.adminSettingsFormError(w, r, "Имя Telegram-бота слишком длинное")
 		return
 	}
-	maxSubs, err := parseOptionalSettingInt(r.FormValue("max_subscriptions_per_user"), 1, 1000)
-	if err != nil {
-		h.adminSettingsFormError(w, r, "Максимум устройств должен быть от 1 до 1000 или пустым")
-		return
-	}
 	inviteHours, err := parseOptionalSettingInt(r.FormValue("default_invite_hours"), 1, 8760)
 	if err != nil {
 		h.adminSettingsFormError(w, r, "Срок приглашения должен быть от 1 до 8760 часов или пустым")
@@ -1287,8 +1297,13 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		kv.KeyTelegramBotName:  botName,
 		kv.KeyRegistrationOpen: strconv.FormatBool(r.FormValue("registration_open") == "on"),
 	}
-	if maxSubs != "" {
-		values[kv.KeyMaxSubsPerUser] = maxSubs
+	if maxSubs := strings.TrimSpace(r.FormValue("max_subscriptions_per_user")); maxSubs != "" {
+		// The setting belonged to the per-device model; delete it so the old
+		// value does not linger and confuse the next operator.
+		if err := kv.Delete(r.Context(), kv.KeyMaxSubsPerUser); err != nil {
+			h.adminError(w, r, fmt.Errorf("delete legacy subscription limit: %w", err))
+			return
+		}
 	}
 	if inviteHours != "" {
 		values[kv.KeyDefaultInviteHours] = inviteHours
@@ -1316,7 +1331,6 @@ func (h *Handlers) adminSettingsFormError(w http.ResponseWriter, r *http.Request
 	data.Base.Error = message
 	data.PanelTitle = strings.TrimSpace(r.FormValue("panel_title"))
 	data.TelegramBotName = strings.TrimSpace(r.FormValue("telegram_bot_name"))
-	data.MaxSubscriptions = parseDisplaySettingInt(r.FormValue("max_subscriptions_per_user"), data.MaxSubscriptions)
 	data.DefaultInviteHours = parseDisplaySettingInt(r.FormValue("default_invite_hours"), data.DefaultInviteHours)
 	data.RegistrationOpen = r.FormValue("registration_open") == "on"
 	h.render(w, r, "admin/settings.html", data)

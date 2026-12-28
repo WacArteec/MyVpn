@@ -11,7 +11,6 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/kv"
-	submodel "git.cu3rd.ru/cu3rd/vpn/models/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/services/subscription"
 )
 
@@ -33,12 +32,8 @@ func (h *handler) devices(ctx context.Context, req *request) error {
 	if err != nil {
 		return err
 	}
-	used, limit, err := quota(ctx, req.account.ID)
-	if err != nil {
-		return err
-	}
+	text := "<b>Подписка</b>"
 	page, pages := paginate(len(views), req.args)
-	text := fmt.Sprintf("<b>Устройства</b> (%d из %d)", used, limit)
 	if len(views) == 0 {
 		text += "\n\n" + TEXT_NO_DEVICES
 	}
@@ -47,7 +42,7 @@ func (h *handler) devices(ctx context.Context, req *request) error {
 		text += "\n\n" + describeDevice(v)
 		id := strconv.FormatInt(v.Sub.ID, 10)
 		kb.add(
-			button{Text: "📄 " + truncate(v.Sub.Label, BUTTON_LABEL_LEN), Data: "cf:" + id},
+			button{Text: "📄 " + truncate(v.Sub.DeviceName(), BUTTON_LABEL_LEN), Data: "cf:" + id},
 			button{Text: "Отозвать", Data: "rq:" + id},
 		)
 	}
@@ -72,19 +67,9 @@ func (h *handler) liveDevices(ctx context.Context, userID int64) ([]*subscriptio
 	return live, nil
 }
 
-// quota показывает активные подписки: именно этот счётчик использует сервис
-// services/subscription при фактическом создании устройства.
-func quota(ctx context.Context, userID int64) (used, limit int64, err error) {
-	used, err = submodel.CountByUser(ctx, userID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("count devices: %w", err)
-	}
-	return used, kv.GetInt(ctx, kv.KeyMaxSubsPerUser, subscription.DefaultMaxPerUser), nil
-}
-
 func describeDevice(v *subscription.View) string {
 	return fmt.Sprintf("<b>%s</b> · %s · %s\n%s\n↑ %s  ↓ %s",
-		escape(v.Sub.Label), escape(v.Protocol), escape(v.EndpointName),
+		escape(v.Sub.DeviceName()), escape(v.Protocol), escape(v.EndpointName),
 		deviceState(v), humanBytes(v.Sub.BytesUp), humanBytes(v.Sub.BytesDown))
 }
 
@@ -110,13 +95,14 @@ func (h *handler) chooseEndpoint(ctx context.Context, req *request) error {
 		_, err := h.reply(ctx, req, TEXT_BAD_LABEL, nil)
 		return err
 	}
-	used, limit, err := quota(ctx, req.account.ID)
+	// One account has one subscription: if it already exists, there is nothing
+	// to choose — the same link is delivered again.
+	existing, err := h.subs.List(ctx, req.account.ID)
 	if err != nil {
-		return err
+		return fmt.Errorf("list subscriptions: %w", err)
 	}
-	if used >= limit {
-		_, err = h.reply(ctx, req, limitText(limit), nil)
-		return err
+	if len(existing) > 0 {
+		return h.deliver(ctx, req.chatID, existing[0])
 	}
 	kb, err := endpointKeyboard(ctx)
 	if err != nil {
@@ -166,7 +152,7 @@ func (h *handler) createDevice(ctx context.Context, req *request) error {
 		return h.replyCreateError(ctx, req, err)
 	}
 	h.audit(ctx, req.account, audit.ActionSubCreate, strconv.FormatInt(sub.ID, 10))
-	if _, err := h.reply(ctx, req, "✅ Устройство «"+escape(sub.Label)+"» создано.", nil); err != nil {
+	if _, err := h.reply(ctx, req, "✅ Устройство «"+escape(sub.DeviceName())+"» создано.", nil); err != nil {
 		return err
 	}
 	view, err := h.subs.Get(ctx, req.account, sub.ID)
@@ -229,7 +215,7 @@ func (h *handler) deliver(ctx context.Context, chatID int64, view *subscription.
 	if err != nil {
 		return fmt.Errorf("render device %d: %w", view.Sub.ID, err)
 	}
-	title := "<b>" + escape(view.Sub.Label) + "</b> · " + escape(view.Protocol)
+	title := "<b>" + escape(view.Sub.DeviceName()) + "</b> · " + escape(view.Protocol)
 	chunks := []string{title}
 	if client.URI != "" {
 		chunks = []string{title + "\nСсылка для импорта (нажмите, чтобы скопировать):"}
@@ -243,7 +229,7 @@ func (h *handler) deliver(ctx context.Context, chatID int64, view *subscription.
 		return nil
 	}
 	name := fmt.Sprintf("vpn-%d-%s", view.Sub.ID, client.ConfigName)
-	return h.api.sendDocument(ctx, chatID, name, client.ConfigBody, "Конфигурация: "+view.Sub.Label)
+	return h.api.sendDocument(ctx, chatID, name, client.ConfigBody, "Конфигурация: "+view.Sub.DeviceName())
 }
 
 // revoke — команда: без номера показывает список, с номером просит подтверждение.
@@ -266,7 +252,7 @@ func (h *handler) revokeList(ctx context.Context, req *request) error {
 	page, pages := paginate(len(views), req.args)
 	kb := new(keyboard)
 	for _, v := range pageOf(views, page) {
-		text := truncate(v.Sub.Label, BUTTON_LABEL_LEN) + " · " + v.Protocol
+		text := truncate(v.Sub.DeviceName(), BUTTON_LABEL_LEN) + " · " + v.Protocol
 		kb.add(button{Text: text, Data: "rq:" + strconv.FormatInt(v.Sub.ID, 10)})
 	}
 	kb.add(pageButtons("rl", page, pages)...)
@@ -289,7 +275,7 @@ func (h *handler) revokeAsk(ctx context.Context, req *request) error {
 		button{Text: "Да, отозвать", Data: "ry:" + strconv.FormatInt(view.Sub.ID, 10)},
 		button{Text: "Отмена", Data: "no"},
 	)
-	text := "Отозвать устройство «" + escape(view.Sub.Label) + "»? Его ключ перестанет работать навсегда."
+	text := "Отозвать устройство «" + escape(view.Sub.DeviceName()) + "»? Его ключ перестанет работать навсегда."
 	_, err = h.reply(ctx, req, text, kb)
 	return err
 }
@@ -307,7 +293,7 @@ func (h *handler) revokeConfirm(ctx context.Context, req *request) error {
 		return fmt.Errorf("revoke device %d: %w", view.Sub.ID, err)
 	}
 	h.audit(ctx, req.account, audit.ActionSubRevoke, strconv.FormatInt(view.Sub.ID, 10))
-	_, err = h.reply(ctx, req, "Устройство «"+escape(view.Sub.Label)+"» отозвано.", nil)
+	_, err = h.reply(ctx, req, "Устройство «"+escape(view.Sub.DeviceName())+"» отозвано.", nil)
 	return err
 }
 

@@ -12,15 +12,14 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"git.cu3rd.ru/cu3rd/vpn/models/audit"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	"git.cu3rd.ru/cu3rd/vpn/models/device"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/telegram"
 	"git.cu3rd.ru/cu3rd/vpn/models/usage"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
-	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 	subservice "git.cu3rd.ru/cu3rd/vpn/services/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/web"
 
@@ -34,6 +33,7 @@ func mountUser(h *Handlers, r chi.Router) {
 	r.Get("/", h.requireUser(h.dashboard))
 	r.Get("/devices", h.requireUser(h.devices))
 	r.Post("/devices", h.requireUser(h.createDevice))
+	r.Post("/devices/rotate", h.requireUser(h.rotateOwnSubscription))
 	r.Get("/devices/{id}", h.requireUser(h.device))
 	r.Post("/devices/{id}/toggle", h.requireUser(h.toggleDevice))
 	r.Post("/devices/{id}/revoke", h.requireUser(h.revokeDevice))
@@ -44,33 +44,24 @@ func mountUser(h *Handlers, r chi.Router) {
 	r.Post("/account/telegram/unlink", h.requireUser(h.unlinkTelegram))
 }
 
-type dashboardSubscription struct {
-	View *subservice.View
-	// SubURL is the public address a client imports; ConfigURL and LinkURL are
-	// the same credential in its two forms (YAML file and olcrtc:// URI).
-	SubURL    string
-	ConfigURL string
-	LinkURL   string
-	QR        template.URL
-}
-
 type dashboardPage struct {
 	web.Base
+	View          *subservice.View
+	SubURL        string
+	QR            template.URL
 	TotalDevices  int
 	OnlineDevices int
 	Traffic24     int64
 	Traffic30     int64
-	Online        []*subservice.View
-	Subscriptions []dashboardSubscription
 	EndpointCount int
 }
 
 func (h *Handlers) dashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u := actor(r)
-	views, err := h.Subs.List(ctx, u.ID)
+	view, err := h.Subs.GetForUser(ctx, u.ID)
 	if err != nil {
-		h.serverError(w, r, "получить устройства", err)
+		h.serverError(w, r, "получить подписку", err)
 		return
 	}
 	endpoints, err := enabledEndpoints(ctx)
@@ -88,33 +79,21 @@ func (h *Handlers) dashboard(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, r, "получить трафик за 30 дней", err)
 		return
 	}
-
-	online := make([]*subservice.View, 0, len(views))
-	subs := make([]dashboardSubscription, 0, len(views))
-	for _, view := range views {
-		if view.Online {
-			online = append(online, view)
-		}
-		item := dashboardSubscription{View: view}
-		item.SubURL = subscriptionURL(view.Sub.Token)
-		item.ConfigURL = item.SubURL
-		item.LinkURL = item.SubURL + "/link"
-		qr, err := qrDataURL(item.SubURL)
-		if err != nil {
-			h.serverError(w, r, "создать QR-код", err)
-			return
-		}
-		item.QR = qr
-		subs = append(subs, item)
+	subURL := subscriptionURL(view.Sub.Token)
+	qr, err := qrDataURL(subURL)
+	if err != nil {
+		h.serverError(w, r, "создать QR-код", err)
+		return
 	}
 	data := dashboardPage{
 		Base:          h.base(w, r, "Обзор", "dashboard"),
-		TotalDevices:  len(views),
-		OnlineDevices: len(online),
+		View:          view,
+		SubURL:        subURL,
+		QR:            qr,
+		TotalDevices:  int(view.DeviceCount),
+		OnlineDevices: activeDevices(view.Devices),
 		Traffic24:     traffic24,
 		Traffic30:     traffic30,
-		Online:        online,
-		Subscriptions: subs,
 		EndpointCount: len(endpoints),
 	}
 	h.render(w, r, "user/dashboard.html", data)
@@ -122,66 +101,53 @@ func (h *Handlers) dashboard(w http.ResponseWriter, r *http.Request) {
 
 type devicesPage struct {
 	web.Base
-	Devices   []*subservice.View
-	Endpoints []*endpoint.Endpoint
+	View   *subservice.View
+	SubURL string
+	QR     template.URL
 }
 
 func (h *Handlers) devices(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	views, err := h.Subs.List(ctx, actor(r).ID)
+	view, err := h.Subs.GetForUser(ctx, actor(r).ID)
 	if err != nil {
-		h.serverError(w, r, "получить устройства", err)
+		h.serverError(w, r, "получить подписку", err)
 		return
 	}
-	endpoints, err := enabledEndpoints(ctx)
+	subURL := subscriptionURL(view.Sub.Token)
+	qr, err := qrDataURL(subURL)
 	if err != nil {
-		h.serverError(w, r, "получить конфигурации", err)
+		h.serverError(w, r, "создать QR-код", err)
 		return
 	}
 	data := devicesPage{
-		Base:      h.base(w, r, "Устройства", "devices"),
-		Devices:   views,
-		Endpoints: endpoints,
+		Base:   h.base(w, r, "Подписка и устройства", "devices"),
+		View:   view,
+		SubURL: subURL,
+		QR:     qr,
 	}
 	h.render(w, r, "user/devices.html", data)
 }
 
+// createDevice keeps the old POST working: there is one subscription, so the
+// action is idempotent and simply sends the account to its link.
 func (h *Handlers) createDevice(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCSRF(w, r) {
 		return
 	}
-	endpointID, err := parsePositiveID(r.PostFormValue("endpoint_id"))
-	if err != nil {
-		h.fail(w, r, http.StatusBadRequest, "Выберите конфигурацию")
-		return
-	}
-	label := strings.TrimSpace(r.PostFormValue("label"))
-	if utf8.RuneCountInString(label) > 64 || hasControl(label) {
-		h.fail(w, r, http.StatusBadRequest, "Название устройства должно быть не длиннее 64 символов")
-		return
-	}
-
 	u := actor(r)
-	sub, err := h.Subs.Create(r.Context(), u, u.ID, endpointID, label)
+	sub, err := h.Subs.Ensure(r.Context(), u.ID)
 	if err != nil {
-		switch {
-		case errors.Is(err, subservice.ErrLimit):
-			h.fail(w, r, http.StatusForbidden, "Достигнут лимит устройств")
-		case errors.Is(err, subservice.ErrEndpointDisabled):
-			h.fail(w, r, http.StatusBadRequest, "Эта конфигурация больше недоступна")
-		default:
-			h.serverError(w, r, "создать устройство", err)
-		}
+		h.serverError(w, r, "создать подписку", err)
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionSubCreate, strconv.FormatInt(sub.ID, 10), "")
-	redirectTo(w, r, "/devices/"+strconv.FormatInt(sub.ID, 10), "Устройство создано")
+	redirectTo(w, r, "/devices", "Ссылка подписки готова")
 }
 
 type devicePage struct {
 	web.Base
 	View        *subservice.View
-	Client      protocol.Client
+	SubURL      string
 	QR          template.URL
 	Sessions    []*usage.Session
 	TrafficUp   int64
@@ -191,7 +157,7 @@ type devicePage struct {
 func (h *Handlers) device(w http.ResponseWriter, r *http.Request) {
 	id, err := routeID(r)
 	if err != nil {
-		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор устройства")
+		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор подписки")
 		return
 	}
 	view, err := h.Subs.Get(r.Context(), actor(r), id)
@@ -199,24 +165,21 @@ func (h *Handlers) device(w http.ResponseWriter, r *http.Request) {
 		h.handleSubscriptionError(w, r, err)
 		return
 	}
-	client := view.Client
 	sessions, err := usage.Sessions(r.Context(), id, 20)
 	if err != nil {
-		h.serverError(w, r, "получить сессии устройства", err)
+		h.serverError(w, r, "получить сессии подписки", err)
 		return
 	}
-	qr := template.URL("")
-	if client.URI != "" {
-		qr, err = qrDataURL(client.URI)
-		if err != nil {
-			h.serverError(w, r, "создать QR-код", err)
-			return
-		}
+	subURL := subscriptionURL(view.Sub.Token)
+	qr, err := qrDataURL(subURL)
+	if err != nil {
+		h.serverError(w, r, "создать QR-код", err)
+		return
 	}
 	data := devicePage{
-		Base:        h.base(w, r, view.Sub.Label, "devices"),
+		Base:        h.base(w, r, "Подписка", "devices"),
 		View:        view,
-		Client:      client,
+		SubURL:      subURL,
 		QR:          qr,
 		Sessions:    sessions,
 		TrafficUp:   view.Sub.BytesUp,
@@ -231,12 +194,12 @@ func (h *Handlers) toggleDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := routeID(r)
 	if err != nil {
-		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор устройства")
+		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор подписки")
 		return
 	}
 	enabled, ok := parseEnabled(r.PostFormValue("enabled"))
 	if !ok {
-		h.fail(w, r, http.StatusBadRequest, "Некорректное состояние устройства")
+		h.fail(w, r, http.StatusBadRequest, "Некорректное состояние подписки")
 		return
 	}
 	view, err := h.Subs.Get(r.Context(), actor(r), id)
@@ -245,7 +208,7 @@ func (h *Handlers) toggleDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if enabled && view.Sub.RevokedUnix != 0 {
-		h.fail(w, r, http.StatusConflict, "Отозванное устройство нельзя включить")
+		h.fail(w, r, http.StatusConflict, "Отозванную подписку нельзя включить")
 		return
 	}
 	if err := h.Subs.Toggle(r.Context(), actor(r), id, enabled); err != nil {
@@ -253,7 +216,27 @@ func (h *Handlers) toggleDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionSubToggle, strconv.FormatInt(id, 10), strconv.FormatBool(enabled))
-	redirectTo(w, r, "/devices/"+strconv.FormatInt(id, 10), "Состояние устройства обновлено")
+	redirectTo(w, r, "/devices", "Состояние подписки обновлено")
+}
+
+// rotateOwnSubscription is the button of the devices page: a new token, the
+// old URL dies, the tracked devices are forgotten.
+func (h *Handlers) rotateOwnSubscription(w http.ResponseWriter, r *http.Request) {
+	if !h.checkCSRF(w, r) {
+		return
+	}
+	u := actor(r)
+	sub, err := h.Subs.Ensure(r.Context(), u.ID)
+	if err != nil {
+		h.serverError(w, r, "получить подписку", err)
+		return
+	}
+	if _, err := h.Subs.Rotate(r.Context(), u, sub.ID); err != nil {
+		h.handleSubscriptionError(w, r, err)
+		return
+	}
+	h.audit(r.Context(), r, audit.ActionSubRotate, strconv.FormatInt(sub.ID, 10), "")
+	redirectTo(w, r, "/devices", "Ссылка перевыпущена, старая больше не работает")
 }
 
 func (h *Handlers) revokeDevice(w http.ResponseWriter, r *http.Request) {
@@ -262,19 +245,19 @@ func (h *Handlers) revokeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := routeID(r)
 	if err != nil {
-		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор устройства")
+		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор подписки")
 		return
 	}
 	if _, err := h.Subs.Get(r.Context(), actor(r), id); err != nil {
 		h.handleSubscriptionError(w, r, err)
 		return
 	}
-	if err := h.Subs.Revoke(r.Context(), actor(r), id); err != nil {
+	if _, err := h.Subs.Rotate(r.Context(), actor(r), id); err != nil {
 		h.handleSubscriptionError(w, r, err)
 		return
 	}
-	h.audit(r.Context(), r, audit.ActionSubRevoke, strconv.FormatInt(id, 10), "")
-	redirectTo(w, r, "/devices/"+strconv.FormatInt(id, 10), "Устройство отозвано")
+	h.audit(r.Context(), r, audit.ActionSubRotate, strconv.FormatInt(id, 10), "")
+	redirectTo(w, r, "/devices", "Ссылка перевыпущена, старая больше не работает")
 }
 
 func (h *Handlers) deleteDevice(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +266,7 @@ func (h *Handlers) deleteDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := routeID(r)
 	if err != nil {
-		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор устройства")
+		h.fail(w, r, http.StatusBadRequest, "Некорректный идентификатор подписки")
 		return
 	}
 	if _, err := h.Subs.Get(r.Context(), actor(r), id); err != nil {
@@ -295,10 +278,10 @@ func (h *Handlers) deleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r.Context(), r, audit.ActionSubDelete, strconv.FormatInt(id, 10), "")
-	redirectTo(w, r, "/devices", "Устройство удалено")
+	redirectTo(w, r, "/devices", "Подписка удалена")
 }
 
-// trafficChartWindow is how far back the per-device chart is drawn.
+// trafficChartWindow is how far back the per-account chart is drawn.
 const trafficChartWindow = 7 * 24 * time.Hour
 
 type trafficPage struct {
@@ -330,7 +313,7 @@ func (h *Handlers) traffic(w http.ResponseWriter, r *http.Request) {
 	rangeKey, fromUnix := trafficRange(r.URL.Query().Get("range"))
 	views, err := h.Subs.List(r.Context(), actor(r).ID)
 	if err != nil {
-		h.serverError(w, r, "получить устройства", err)
+		h.serverError(w, r, "получить подписку", err)
 		return
 	}
 	devices := make([]trafficDevice, 0, len(views))
@@ -489,6 +472,19 @@ func totalTraffic(ctx context.Context, userID, fromUnix int64) (int64, error) {
 	return up + down, nil
 }
 
+// activeDevices counts the fingerprints that fetched the subscription inside
+// the activity window. It says nothing about the tunnel itself.
+func activeDevices(items []*device.Device) int {
+	since := subservice.OnlineSince()
+	count := 0
+	for _, item := range items {
+		if item.LastSeenUnix >= since {
+			count++
+		}
+	}
+	return count
+}
+
 func getTelegramLink(ctx context.Context, userID int64) (*telegram.Link, error) {
 	link, err := telegram.GetByUser(ctx, userID)
 	if errors.Is(err, db.ErrNotExist) {
@@ -544,11 +540,11 @@ func hasControl(s string) bool {
 func (h *Handlers) handleSubscriptionError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, db.ErrNotExist):
-		h.fail(w, r, http.StatusNotFound, "Устройство не найдено")
+		h.fail(w, r, http.StatusNotFound, "Подписка не найдена")
 	case errors.Is(err, subservice.ErrForbidden):
-		h.fail(w, r, http.StatusForbidden, "Нет доступа к этому устройству")
+		h.fail(w, r, http.StatusForbidden, "Нет доступа к этой подписке")
 	default:
-		h.serverError(w, r, "обработать устройство", err)
+		h.serverError(w, r, "обработать подписку", err)
 	}
 }
 

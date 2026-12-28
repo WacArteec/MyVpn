@@ -61,7 +61,7 @@ func trafficReport(ctx context.Context, views []*subscription.View, p period, fr
 			continue
 		}
 		all.up, all.down = all.up+t.up, all.down+t.down
-		label := "<b>" + escape(v.Sub.Label) + "</b>"
+		label := "<b>" + escape(v.Sub.DeviceName()) + "</b>"
 		if revoked {
 			label += " (отозвано)"
 		}

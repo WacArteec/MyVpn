@@ -1,6 +1,16 @@
 {{define "content"}}
 {{template "admin_nav" .}}
-<section class="page-head"><div><h1>Устройства</h1><p class="sub">Учетные данные пользователей VPN</p></div></section>
-<section class="card">{{if .Items}}<div class="card-body tight"><table class="table"><thead><tr><th>Пользователь</th><th>Устройство</th><th>Точка</th><th>Состояние</th><th>Трафик</th><th></th></tr></thead><tbody>{{range .Items}}<tr><td data-label="Пользователь">{{.Owner.Display}}<div class="dim small">{{.Owner.Login}}</div></td><td data-label="Устройство">{{.Sub.Label}}</td><td data-label="Точка">{{.EndpointName}} · {{.Protocol}}</td><td data-label="Состояние">{{if .Sub.Enabled}}{{if .Sub.RevokedUnix}}<span class="badge err">Отозвано</span>{{else}}<span class="badge on">Включено</span>{{end}}{{else}}<span class="badge off">Выключено</span>{{end}}<div class="dim small">Последняя активность: {{if .Sub.LastSeenUnix}}{{ago .Sub.LastSeenUnix}}{{else}}никогда{{end}}</div></td><td data-label="Трафик">↑ {{bytes .Sub.BytesUp}}<br>↓ {{bytes .Sub.BytesDown}}</td><td class="actions" data-label="Действие">{{if eq .Sub.RevokedUnix 0}}<form method="post" action="/admin/subscriptions/{{.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="enabled" value="{{if .Sub.Enabled}}off{{else}}on{{end}}"><button class="btn sm" type="submit">{{if .Sub.Enabled}}Выключить{{else}}Включить{{end}}</button></form>{{end}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Устройств пока нет.</p></div>{{end}}</section>
+<section class="page-head"><div><h1>Подписки</h1><p class="sub">Одна подписка на аккаунт; устройства — отпечатки User-Agent, запросившие ссылку</p></div></section>
+<section class="card">{{if .Items}}<div class="card-body tight"><table class="table"><thead><tr><th>Пользователь</th><th>Устройства</th><th>Состояние</th><th>Трафик</th><th></th></tr></thead><tbody>{{range .Items}}<tr>
+<td data-label="Пользователь">{{.Owner.Display}}<div class="dim small">{{.Owner.Login}}</div></td>
+<td data-label="Устройства"><strong>{{.DeviceCount}}</strong> <span class="dim small">шт.</span>
+  {{if .Devices}}<div class="dim small" style="margin-top:.35rem">{{range .Devices}}{{.Label}} · {{default .UAText "—"}} · {{default .LastIP "—"}} · {{if .LastSeenUnix}}{{ago .LastSeenUnix}}{{else}}никогда{{end}}<br>{{end}}</div>{{end}}
+</td>
+<td data-label="Состояние">{{if .Sub.Enabled}}{{if .Sub.RevokedUnix}}<span class="badge err">Отозвано</span>{{else}}<span class="badge on">Включено</span>{{end}}{{else}}<span class="badge off">Выключено</span>{{end}}<div class="dim small">Последний запрос: {{if .Sub.LastSeenUnix}}{{ago .Sub.LastSeenUnix}}{{else}}никогда{{end}}</div></td>
+<td data-label="Трафик">↑ {{bytes .Sub.BytesUp}}<br>↓ {{bytes .Sub.BytesDown}}<div class="dim small">по аккаунту</div></td>
+<td class="actions" data-label="Действие">
+  {{if eq .Sub.RevokedUnix 0}}<form method="post" action="/admin/subscriptions/{{.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="enabled" value="{{if .Sub.Enabled}}off{{else}}on{{end}}"><button class="btn sm" type="submit">{{if .Sub.Enabled}}Выключить{{else}}Включить{{end}}</button></form>{{end}}
+  <form method="post" action="/admin/subscriptions/{{.Sub.ID}}/rotate" data-confirm="Перевыпустить ссылку? Старая сразу перестанет работать."><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn sm danger" type="submit">Перевыпустить</button></form>
+</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Подписок пока нет.</p></div>{{end}}</section>
 {{template "pager" .}}
 {{end}}

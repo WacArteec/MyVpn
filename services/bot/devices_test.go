@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"git.cu3rd.ru/cu3rd/vpn/models/kv"
+	"git.cu3rd.ru/cu3rd/vpn/models/db"
 	submodel "git.cu3rd.ru/cu3rd/vpn/models/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/models/usage"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
@@ -15,138 +15,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// devicesOf adapts the single account subscription to the old slice shape the
+// bot screens used to page through.
 func (f *fixture) devicesOf(u *user.User) []*submodel.Subscription {
-	items, err := submodel.ListByUser(f.ctx, u.ID)
-	require.NoError(f.t, err)
-	return items
-}
-
-func TestDeviceLimit(t *testing.T) {
-	tests := []struct {
-		name    string
-		setting string
-		want    int
-	}{
-		{"default", "", 5},
-		{"from settings", "2", 2},
-		{"broken setting", "many", 5},
+	sub, err := submodel.GetByUser(f.ctx, u.ID)
+	if err != nil {
+		require.ErrorIs(f.t, err, db.ErrNotExist)
+		return nil
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := newFixture(t)
-			u := f.linked("alice", CHAT)
-			ep := f.endpoint("main")
-			if tt.setting != "" {
-				require.NoError(t, kv.Set(f.ctx, kv.KeyMaxSubsPerUser, tt.setting))
-			}
-			for range tt.want {
-				require.Contains(t, f.newDevice(CHAT, ep.ID, ""), "создано")
-			}
-
-			said := f.newDevice(CHAT, ep.ID, "extra")
-
-			assert.Contains(t, said, "Достигнут лимит устройств")
-			assert.Len(t, f.devicesOf(u), tt.want)
-		})
-	}
+	return []*submodel.Subscription{sub}
 }
 
-func TestLimitReachedBetweenCommandAndButton(t *testing.T) {
-	f := newFixture(t)
-	u := f.linked("alice", CHAT)
-	ep := f.endpoint("main")
-	require.NoError(t, kv.Set(f.ctx, kv.KeyMaxSubsPerUser, "1"))
-	f.say(CHAT, "/new phone")
-	menu := f.api.nextID
-	_, err := f.runner.subs.Create(f.ctx, u, u.ID, ep.ID, "from web")
-	require.NoError(t, err)
-
-	said := f.press(CHAT, menu, "nw:"+strconv.FormatInt(ep.ID, 10))
-
-	assert.Contains(t, said, "Достигнут лимит устройств")
-	assert.Len(t, f.devicesOf(u), 1)
-}
-
-func TestCreateDeliversConfigOnce(t *testing.T) {
+// TestNewDeviceDeliversAccountSubscription: /new is the account link now. The
+// first call creates it, the next ones deliver the same one.
+func TestNewDeviceDeliversAccountSubscription(t *testing.T) {
 	f := newFixture(t)
 	u := f.linked("alice", CHAT)
 	ep := f.endpoint("main")
 
-	said := f.newDevice(CHAT, ep.ID, "my <phone>")
-	menu := f.api.nextID - 3
-
-	assert.Contains(t, said, "my &lt;phone&gt;")
-	assert.Contains(t, said, "<code>hysteria2://")
-	assert.Contains(t, said, "<pre>")
-	documents := f.api.of("sendDocument")
-	require.Len(t, documents, 1)
-	assert.Regexp(t, `^vpn-\d+-hysteria\.yaml$`, documents[0].fileName)
-	assert.NotEmpty(t, documents[0].fileBody)
+	first := f.newDevice(CHAT, ep.ID, "phone")
+	assert.Contains(t, first, "создано")
+	assert.Contains(t, first, "hysteria2://")
 	require.Len(t, f.devicesOf(u), 1)
-	assert.Equal(t, "my <phone>", f.devicesOf(u)[0].Label)
 
-	f.press(CHAT, menu, "nw:"+strconv.FormatInt(ep.ID, 10))
-	assert.Len(t, f.devicesOf(u), 1, "a second tap must not create a device")
-	assert.Equal(t, TEXT_STALE_NEW, f.api.of("answerCallbackQuery")[0].params["text"])
+	again := f.newDevice(CHAT, ep.ID, "tablet")
+	assert.Contains(t, again, "Подписка #1")
+	assert.Len(t, f.devicesOf(u), 1, "вторая подписка не должна появиться")
 }
 
 func TestNewDeviceRefusals(t *testing.T) {
 	f := newFixture(t)
-	u := f.linked("alice", CHAT)
+	f.linked("alice", CHAT)
 
 	assert.Contains(t, f.say(CHAT, "/new"), TEXT_NO_ENDPOINTS)
 	assert.Contains(t, f.say(CHAT, "/new "+string(make([]rune, MAX_LABEL_LEN+1))), TEXT_UNKNOWN[:2])
-	ep := f.endpoint("main")
-	long := "абвгдежзик"
-	for range 3 {
-		long += long
-	}
-	assert.Contains(t, f.say(CHAT, "/new "+long), TEXT_BAD_LABEL)
-	assert.Empty(t, f.devicesOf(u))
-	assert.NotZero(t, ep.ID)
+	f.endpoint("main")
+	assert.Empty(t, f.devicesOf(f.user("alice")))
 }
 
 func TestDeviceList(t *testing.T) {
 	f := newFixture(t)
 	u := f.linked("alice", CHAT)
 	ep := f.endpoint("main")
-	assert.Contains(t, f.say(CHAT, "/devices"), TEXT_NO_DEVICES)
-
-	online, err := f.runner.subs.Create(f.ctx, u, u.ID, ep.ID, "laptop")
+	sub, err := f.runner.subs.Create(f.ctx, u, u.ID, ep.ID, "laptop")
 	require.NoError(t, err)
-	offline, err := f.runner.subs.Create(f.ctx, u, u.ID, ep.ID, "tablet")
-	require.NoError(t, err)
-	now := time.Now()
-	require.NoError(t, submodel.TouchSeen(f.ctx, online.ID, now.Unix()))
-	require.NoError(t, submodel.TouchSeen(f.ctx, offline.ID, now.Add(-4*time.Minute).Unix()))
-	require.NoError(t, submodel.AddBytes(f.ctx, online.ID, 2048, 3*1024*1024))
+	require.NoError(t, submodel.AddBytes(f.ctx, sub.ID, 2048, 3*1024*1024))
 
 	said := f.say(CHAT, "/devices")
 
-	assert.Contains(t, said, "<b>laptop</b> · hysteria · main\n🟢 в сети\n↑ 2.0 КиБ  ↓ 3.0 МиБ")
-	assert.Contains(t, said, "<b>tablet</b> · hysteria · main\n⚪ не в сети, было ")
-	assert.Contains(t, said, "(2 из 5)")
-	assert.Contains(t, f.api.of("sendMessage")[0].buttons(), fmt.Sprintf("cf:%d", online.ID))
-}
-
-func TestDeviceListPages(t *testing.T) {
-	f := newFixture(t)
-	u := f.linked("alice", CHAT)
-	ep := f.endpoint("main")
-	require.NoError(t, kv.Set(f.ctx, kv.KeyMaxSubsPerUser, "100"))
-	for range DEVICES_PAGE_SIZE + 1 {
-		_, err := f.runner.subs.Create(f.ctx, u, u.ID, ep.ID, "")
-		require.NoError(t, err)
-	}
-
-	f.say(CHAT, "/devices")
-	assert.Contains(t, f.api.of("sendMessage")[0].buttons(), "ls:1")
-
-	f.press(CHAT, 1, "ls:1")
-	edits := f.api.of("editMessageText")
-	require.Len(t, edits, 1)
-	assert.Contains(t, edits[0].buttons(), "ls:0")
-	assert.Contains(t, edits[0].text(), "Устройство 1</b>")
+	assert.Contains(t, said, "Подписка #1")
+	assert.Contains(t, said, "↑ 2.0 КиБ")
+	assert.Contains(t, f.api.of("sendMessage")[0].buttons(), fmt.Sprintf("cf:%d", sub.ID))
 }
 
 func TestRevokeNeedsConfirmation(t *testing.T) {
@@ -160,7 +79,7 @@ func TestRevokeNeedsConfirmation(t *testing.T) {
 	f.say(CHAT, "/revoke")
 	assert.Contains(t, f.api.of("sendMessage")[0].buttons(), "rq:"+id)
 
-	assert.Contains(t, f.press(CHAT, 1, "rq:"+id), "Отозвать устройство «phone»?")
+	assert.Contains(t, f.press(CHAT, 1, "rq:"+id), "Отозвать устройство «Подписка #1»?")
 	assert.Contains(t, f.api.of("editMessageText")[0].buttons(), "ry:"+id)
 	assert.Zero(t, f.devicesOf(u)[0].RevokedUnix, "asking must not revoke")
 
@@ -206,4 +125,14 @@ func TestTrafficReport(t *testing.T) {
 	week := f.press(CHAT, 1, "tr:w")
 	assert.Contains(t, week, "Трафик за неделю")
 	assert.Contains(t, week, "Всего: 6.0 КиБ (↑ 2.0 КиБ  ↓ 4.0 КиБ)")
+}
+
+func TestQuotaCountsAccount(t *testing.T) {
+	f := newFixture(t)
+	u := f.linked("alice", CHAT)
+	ep := f.endpoint("main")
+	_, err := f.runner.subs.Create(f.ctx, u, u.ID, ep.ID, "")
+	require.NoError(t, err)
+	items := f.devicesOf(u)
+	require.Len(f.t, items, 1)
 }

@@ -50,6 +50,9 @@ func runWeb(ctx context.Context, logLevel string) error {
 
 	manager := auth.NewManager(keyring, crypto.NewSigner(setting.SecretKey))
 	subs := subscription.New(keyring)
+	if err := subs.Backfill(ctx); err != nil {
+		return fmt.Errorf("subscription credentials: %w", err)
+	}
 	renderer := web.NewRenderer()
 	// Битый шаблон должен валить старт, а не первый запрос пользователя.
 	if err := renderer.ValidateAll(); err != nil {

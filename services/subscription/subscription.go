@@ -1,42 +1,52 @@
 // Package subscription is the use case layer between the panel and the
-// protocol drivers: it mints credentials, seals them, renders what a client
-// imports, and answers "which devices are online right now".
+// protocol drivers. One account has one subscription token; every enabled
+// endpoint of every node renders from the same account secret, and the
+// devices that fetch the subscription are tracked by User-Agent.
 package subscription
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
+	"sort"
+	"strings"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/credential"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	"git.cu3rd.ru/cu3rd/vpn/models/device"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
-	"git.cu3rd.ru/cu3rd/vpn/models/kv"
+	"git.cu3rd.ru/cu3rd/vpn/models/node"
 	"git.cu3rd.ru/cu3rd/vpn/models/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 )
 
-// OnlineWindow is how long after the last report a device still counts as
-// connected: the agent reports every 30 seconds, so three minutes of silence
-// means the tunnel is gone.
-const OnlineWindow = 3 * time.Minute
+// OnlineWindow is how recently a device must have fetched the subscription to
+// count as active in the interface. It is not a tunnel state: the panel cannot
+// see per-device connections, only when the client last pulled the list.
+const OnlineWindow = 30 * time.Minute
 
-// DefaultMaxPerUser is the subscription cap when the panel setting is absent.
-const DefaultMaxPerUser = 5
+// DefaultMaxPerUser is kept for source compatibility with the bot: the model
+// is one subscription per account now.
+const DefaultMaxPerUser = 1
 
 // Errors the handlers translate into responses.
 var (
-	// ErrForbidden reports an action on somebody else's credential.
+	// ErrForbidden reports an action on somebody else's subscription.
 	ErrForbidden = errors.New("forbidden")
 	// ErrLimit reports that the account reached its subscription cap.
 	ErrLimit = errors.New("subscription limit reached")
-	// ErrEndpointDisabled reports a credential request for a disabled endpoint.
-	ErrEndpointDisabled = errors.New("endpoint is disabled")
+	// ErrEndpointDisabled reports a request that needs at least one endpoint.
+	ErrEndpointDisabled = errors.New("no enabled endpoint")
 	// ErrTokenNotFound reports a public token that resolves to no live
-	// credential. Unknown, disabled, revoked, malformed and orphaned tokens
+	// subscription. Unknown, disabled, revoked, malformed and orphaned tokens
 	// all map here: a public route must not tell them apart.
 	ErrTokenNotFound = errors.New("subscription not found")
 )
@@ -49,9 +59,7 @@ const (
 	TokenMaxLen = 64
 )
 
-// ValidToken reports whether a string can be a token this panel minted. It is
-// a cheap shape check, not proof of existence: scanning bots send paths and
-// binary junk that has no business in a database query.
+// ValidToken reports whether a string can be a token this panel minted.
 func ValidToken(token string) bool {
 	if len(token) < TokenMinLen || len(token) > TokenMaxLen {
 		return false
@@ -70,13 +78,15 @@ func ValidToken(token string) bool {
 
 // View is a subscription as the interface shows it.
 type View struct {
-	Sub          *subscription.Subscription
+	Sub         *subscription.Subscription
+	Devices     []*device.Device
+	DeviceCount int64
+	Online      bool
+	// Client is the importable form of the whole subscription: the first
+	// server URI and the mixed list body. Kept for the bot and the QR code.
+	Client       protocol.Client
 	EndpointName string
 	Protocol     string
-	Online       bool
-	// Client — импортируемая форма учётных данных. Заполняется для
-	// пользовательских выборок; админский список секреты не расшифровывает.
-	Client protocol.Client
 }
 
 // Service holds the dependencies of the use case.
@@ -87,61 +97,56 @@ type Service struct {
 // New builds the service.
 func New(keyring *crypto.Keyring) *Service { return &Service{keyring: keyring} }
 
-// Create mints a credential for an account on an enabled endpoint.
-func (s *Service) Create(ctx context.Context, actor *user.User, ownerID, endpointID int64, label string) (*subscription.Subscription, error) {
-	if actor == nil {
-		return nil, ErrForbidden
+// Ensure returns the account subscription, minting it on first use.
+func (s *Service) Ensure(ctx context.Context, userID int64) (*subscription.Subscription, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("user is required: %w", db.ErrInvalidArgument)
 	}
-	if ownerID != actor.ID && !actor.IsAdmin() {
-		return nil, ErrForbidden
+	sub, err := subscription.GetByUser(ctx, userID)
+	if err == nil {
+		return sub, nil
 	}
-	ep, err := endpoint.GetByID(ctx, endpointID)
-	if err != nil {
-		return nil, err
-	}
-	if !ep.Enabled {
-		return nil, ErrEndpointDisabled
-	}
-	driver, err := protocol.Get(ep.Protocol)
-	if err != nil {
-		return nil, err
-	}
-	limit := kv.GetInt(ctx, kv.KeyMaxSubsPerUser, DefaultMaxPerUser)
-	count, err := subscription.CountByUser(ctx, ownerID)
-	if err != nil {
-		return nil, err
-	}
-	if count >= limit {
-		return nil, ErrLimit
-	}
-	secret, err := driver.NewSecret()
-	if err != nil {
-		return nil, err
-	}
-	sealed, keyID, err := s.keyring.Seal(secret)
-	if err != nil {
+	if !errors.Is(err, db.ErrNotExist) {
 		return nil, err
 	}
 	token, err := crypto.NewToken(18)
 	if err != nil {
 		return nil, err
 	}
-	if label == "" {
-		label = defaultLabel(count)
+	sub, err = subscription.Create(ctx, &subscription.Subscription{UserID: userID, Token: token})
+	if err != nil {
+		// A concurrent first view won the race; return its row.
+		if existing, getErr := subscription.GetByUser(ctx, userID); getErr == nil {
+			return existing, nil
+		}
+		return nil, err
 	}
-	return subscription.Create(ctx, &subscription.Subscription{
-		UserID: ownerID, EndpointID: endpointID, Label: label,
-		SecretEnc: sealed, KeyID: keyID, Token: token,
-	})
+	return sub, nil
 }
 
-// List returns the account's credentials with their endpoint and online state.
+// Create is the old per-device entry point kept for the bot: the model has one
+// subscription per account, so it returns that subscription. The endpoint and
+// label arguments are ignored on purpose — there is nothing to choose.
+func (s *Service) Create(ctx context.Context, actor *user.User, ownerID, _ int64, _ string) (*subscription.Subscription, error) {
+	if actor == nil {
+		return nil, ErrForbidden
+	}
+	if ownerID != actor.ID && !actor.IsAdmin() {
+		return nil, ErrForbidden
+	}
+	return s.Ensure(ctx, ownerID)
+}
+
+// List returns the account's single subscription with its devices.
 func (s *Service) List(ctx context.Context, ownerID int64) ([]*View, error) {
-	subs, err := subscription.ListByUser(ctx, ownerID)
+	sub, err := subscription.GetByUser(ctx, ownerID)
+	if errors.Is(err, db.ErrNotExist) {
+		return []*View{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	views, err := s.views(ctx, subs)
+	views, err := s.views(ctx, []*subscription.Subscription{sub})
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +156,23 @@ func (s *Service) List(ctx context.Context, ownerID int64) ([]*View, error) {
 	return views, nil
 }
 
-// ListAll returns a page of every credential in the panel, for the admin view.
+// GetForUser ensures the subscription exists and returns it.
+func (s *Service) GetForUser(ctx context.Context, ownerID int64) (*View, error) {
+	sub, err := s.Ensure(ctx, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	views, err := s.views(ctx, []*subscription.Subscription{sub})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.attachClients(ctx, views); err != nil {
+		return nil, err
+	}
+	return views[0], nil
+}
+
+// ListAll returns a page of every subscription, for the admin view.
 func (s *Service) ListAll(ctx context.Context, offset, limit int) ([]*View, int64, error) {
 	subs, total, err := subscription.List(ctx, offset, limit)
 	if err != nil {
@@ -164,7 +185,7 @@ func (s *Service) ListAll(ctx context.Context, offset, limit int) ([]*View, int6
 	return views, total, nil
 }
 
-// Get returns one credential the actor may see.
+// Get returns one subscription the actor may see.
 func (s *Service) Get(ctx context.Context, actor *user.User, id int64) (*View, error) {
 	sub, err := subscription.GetByID(ctx, id)
 	if err != nil {
@@ -183,84 +204,384 @@ func (s *Service) Get(ctx context.Context, actor *user.User, id int64) (*View, e
 	return views[0], nil
 }
 
-// Client renders what the device imports.
-func (s *Service) Client(ctx context.Context, sub *subscription.Subscription) (protocol.Client, error) {
-	ep, err := endpoint.GetByID(ctx, sub.EndpointID)
-	if err != nil {
-		return protocol.Client{}, err
-	}
-	driver, err := protocol.Get(ep.Protocol)
-	if err != nil {
-		return protocol.Client{}, err
-	}
-	secret, err := s.keyring.Open(sub.SecretEnc, sub.KeyID)
-	if err != nil {
-		return protocol.Client{}, fmt.Errorf("open secret of subscription %d: %w", sub.ID, err)
-	}
-	return driver.Client(protocol.Endpoint{
-		ID: ep.ID, Name: ep.Name, Protocol: ep.Protocol, Config: json.RawMessage(ep.Config),
-	}, protocol.Credential{Token: sub.Token, Secret: secret, Label: sub.Label})
+// Feed is the mixed subscription list a client imports.
+type Feed struct {
+	Name       string
+	UpdateUnix int64
+	Refresh    string
+	Used       int64
+	Servers    []Server
 }
 
-// PublicClient resolves a subscription by its public bearer token and renders
-// what the client imports. The token is the access: no session is involved.
-// Everything that is not a live credential of a live endpoint is reported as
-// ErrTokenNotFound, so the route cannot be used to probe for tokens.
-func (s *Service) PublicClient(ctx context.Context, token string) (protocol.Client, error) {
+// Server is one rendered endpoint in the feed.
+type Server struct {
+	URI      string
+	Name     string
+	IP       string
+	Protocol string
+	NodeName string
+}
+
+// PublicFeed resolves a bearer token, records the fetching device and renders
+// the mixed list. Recording happens here, on the subscription request, not on
+// a panel login: the fetch is what "activating a subscription" means.
+func (s *Service) PublicFeed(ctx context.Context, token, userAgent, ip string) (*Feed, string, error) {
 	if !ValidToken(token) {
-		return protocol.Client{}, ErrTokenNotFound
+		return nil, "", ErrTokenNotFound
 	}
 	sub, err := subscription.GetByToken(ctx, token)
 	if err != nil {
 		if errors.Is(err, db.ErrNotExist) {
-			return protocol.Client{}, ErrTokenNotFound
+			return nil, "", ErrTokenNotFound
 		}
-		return protocol.Client{}, err
+		return nil, "", err
 	}
 	if !sub.Enabled || sub.RevokedUnix != 0 {
-		return protocol.Client{}, ErrTokenNotFound
+		return nil, "", ErrTokenNotFound
 	}
-	ep, err := endpoint.GetByID(ctx, sub.EndpointID)
+	now := time.Now().Unix()
+	if _, created, err := s.TouchDevice(ctx, sub, userAgent, ip, now); err != nil {
+		return nil, "", err
+	} else if created {
+		slog.InfoContext(ctx, "новое устройство", "subscription", sub.ID, "user", sub.UserID,
+			"family", UAFamily(userAgent), "platform", UAPlatform(userAgent), "ip", ip)
+	}
+	if err := subscription.TouchSeen(ctx, sub.ID, now); err != nil {
+		return nil, "", err
+	}
+	feed, err := s.BuildFeed(ctx, sub, now)
 	if err != nil {
-		if errors.Is(err, db.ErrNotExist) {
-			return protocol.Client{}, ErrTokenNotFound
+		return nil, "", err
+	}
+	return feed, userAgent, nil
+}
+
+// TouchDevice records one subscription fetch and reports whether the
+// fingerprint is new.
+func (s *Service) TouchDevice(ctx context.Context, sub *subscription.Subscription, userAgent, ip string, ts int64) (*device.Device, bool, error) {
+	fp := Fingerprint(userAgent)
+	uaText := CleanUserAgent(userAgent)
+	d, created, err := device.Touch(ctx, sub.ID, sub.UserID, fp, uaText, ip, ts)
+	if err != nil {
+		return nil, false, fmt.Errorf("record device of subscription %d: %w", sub.ID, err)
+	}
+	return d, created, nil
+}
+
+// CredentialsFor returns the plain secret the endpoint accepts for the
+// subscription, minting and storing one on first use. The pair is unique, so a
+// concurrent first request loses the insert and reads the winner's row.
+func (s *Service) CredentialsFor(ctx context.Context, subscriptionID, endpointID int64) (string, error) {
+	c, err := credential.Get(ctx, subscriptionID, endpointID)
+	if errors.Is(err, db.ErrNotExist) {
+		secret, mintErr := crypto.NewHex(32)
+		if mintErr != nil {
+			return "", mintErr
 		}
-		return protocol.Client{}, err
+		sealed, keyID, sealErr := s.keyring.Seal(secret)
+		if sealErr != nil {
+			return "", sealErr
+		}
+		c, err = credential.Create(ctx, &credential.Credential{
+			SubscriptionID: subscriptionID, EndpointID: endpointID, SecretEnc: sealed, KeyID: keyID,
+		})
+		if err != nil {
+			// Another request created it first.
+			c, err = credential.Get(ctx, subscriptionID, endpointID)
+			if err != nil {
+				return "", fmt.Errorf("store credential of subscription %d: %w", subscriptionID, err)
+			}
+		}
 	}
-	if !ep.Enabled {
-		return protocol.Client{}, ErrTokenNotFound
+	if err != nil {
+		return "", err
 	}
-	return s.Client(ctx, sub)
+	secret, err := s.keyring.Open(c.SecretEnc, c.KeyID)
+	if err != nil {
+		return "", fmt.Errorf("open credential of subscription %d endpoint %d: %w", subscriptionID, endpointID, err)
+	}
+	return secret, nil
 }
 
-// Toggle turns a credential on or off.
-func (s *Service) Toggle(ctx context.Context, actor *user.User, id int64, enabled bool) error {
-	sub, err := s.owned(ctx, actor, id)
+// Backfill mints the missing per-endpoint credentials of every live account.
+// It runs once at panel start: after the migration consolidated the old rows,
+// the account must already have a key for every enabled endpoint before the
+// first node asks for its config.
+func (s *Service) Backfill(ctx context.Context) error {
+	subs, err := subscription.ListEnabled(ctx)
 	if err != nil {
 		return err
 	}
-	return subscription.SetEnabled(ctx, sub.ID, enabled)
-}
-
-// Revoke disables a credential for good.
-func (s *Service) Revoke(ctx context.Context, actor *user.User, id int64) error {
-	sub, err := s.owned(ctx, actor, id)
+	endpoints, err := endpoint.List(ctx)
 	if err != nil {
 		return err
 	}
-	return subscription.Revoke(ctx, sub.ID)
-}
-
-// Delete removes a credential and its traffic history.
-func (s *Service) Delete(ctx context.Context, actor *user.User, id int64) error {
-	sub, err := s.owned(ctx, actor, id)
-	if err != nil {
-		return err
+	for _, sub := range subs {
+		if err := s.EnsureCredentials(ctx, sub.ID, endpoints); err != nil {
+			return fmt.Errorf("backfill credentials of subscription %d: %w", sub.ID, err)
+		}
 	}
-	return subscription.Delete(ctx, sub.ID)
+	return nil
 }
 
-// OnlineSince is the timestamp after which a report means "connected now".
+// EnsureCredentials mints the missing per-endpoint secrets of a subscription.
+// The admin enables a new endpoint and the engine gets its key before the next
+// config fetch, without waiting for a client to pull the subscription.
+func (s *Service) EnsureCredentials(ctx context.Context, subscriptionID int64, endpoints []*endpoint.Endpoint) error {
+	for _, ep := range endpoints {
+		if !ep.Enabled {
+			continue
+		}
+		if _, err := s.CredentialsFor(ctx, subscriptionID, ep.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BuildFeed renders every enabled endpoint of every node from the account
+// secret. A broken endpoint is skipped instead of failing the whole list: one
+// bad configuration must not take the other servers away.
+func (s *Service) BuildFeed(ctx context.Context, sub *subscription.Subscription, now int64) (*Feed, error) {
+	endpoints, err := endpoint.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	nodeNames, nodeAddr, err := s.nodeIndex(ctx, endpoints)
+	if err != nil {
+		return nil, err
+	}
+	feed := &Feed{Name: "CU VPN", UpdateUnix: now, Refresh: "10m", Used: sub.BytesUp + sub.BytesDown}
+	seenNames := make(map[string]int, len(endpoints))
+	for _, ep := range endpoints {
+		if !ep.Enabled {
+			continue
+		}
+		driver, err := protocol.Get(ep.Protocol)
+		if err != nil {
+			slog.WarnContext(ctx, "endpoint protocol is not registered", "endpoint", ep.ID, "protocol", ep.Protocol)
+			continue
+		}
+		name := serverName(nodeNames[ep.NodeID], ep.Protocol, ep.Name)
+		if count := seenNames[name]; count > 0 {
+			name = fmt.Sprintf("%s #%d", name, count+1)
+		}
+		seenNames[name]++
+		secret, err := s.CredentialsFor(ctx, sub.ID, ep.ID)
+		if err != nil {
+			slog.WarnContext(ctx, "credential for endpoint", "endpoint", ep.ID, "subscription", sub.ID, "error", err)
+			continue
+		}
+		client, err := driver.Client(protocol.Endpoint{
+			ID: ep.ID, Name: ep.Name, Protocol: ep.Protocol, Config: json.RawMessage(ep.Config),
+		}, protocol.Credential{Token: sub.Token, Secret: secret, Label: name})
+		if err != nil {
+			slog.WarnContext(ctx, "render endpoint for subscription", "endpoint", ep.ID, "error", err)
+			continue
+		}
+		if client.URI == "" {
+			continue
+		}
+		feed.Servers = append(feed.Servers, Server{
+			URI:      withServerLabel(client.URI, ep.Protocol, name),
+			Name:     name,
+			IP:       firstNonEmpty(endpointPublicAddr(ep.Config), nodeAddr[ep.NodeID]),
+			Protocol: ep.Protocol,
+			NodeName: nodeNames[ep.NodeID],
+		})
+	}
+	sort.SliceStable(feed.Servers, func(i, j int) bool {
+		if feed.Servers[i].NodeName != feed.Servers[j].NodeName {
+			return feed.Servers[i].NodeName < feed.Servers[j].NodeName
+		}
+		if feed.Servers[i].Protocol != feed.Servers[j].Protocol {
+			return feed.Servers[i].Protocol < feed.Servers[j].Protocol
+		}
+		return feed.Servers[i].Name < feed.Servers[j].Name
+	})
+	return feed, nil
+}
+
+// nodeIndex maps node ids to their display name and public address. The
+// address is taken from whichever endpoint config declares one (hysteria's
+// public_host today); every endpoint of that node can then show the same IP.
+func (s *Service) nodeIndex(ctx context.Context, endpoints []*endpoint.Endpoint) (map[int64]string, map[int64]string, error) {
+	names := make(map[int64]string, 4)
+	addrs := make(map[int64]string, 4)
+	for _, ep := range endpoints {
+		if _, ok := names[ep.NodeID]; !ok {
+			n, err := node.GetByID(ctx, ep.NodeID)
+			if err != nil {
+				if errors.Is(err, db.ErrNotExist) {
+					names[ep.NodeID] = fmt.Sprintf("node-%d", ep.NodeID)
+					continue
+				}
+				return nil, nil, err
+			}
+			names[ep.NodeID] = n.Name
+		}
+		if addrs[ep.NodeID] == "" {
+			addrs[ep.NodeID] = endpointPublicAddr(ep.Config)
+		}
+	}
+	return names, addrs, nil
+}
+
+// endpointPublicAddr reads the public address out of an endpoint config
+// without importing the protocol package's private config type.
+func endpointPublicAddr(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	cfg := map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return ""
+	}
+	for _, key := range []string{"public_host", "public_ip", "public_address", "address"} {
+		if value, ok := cfg[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func serverName(nodeName, kind, endpointName string) string {
+	if nodeName == "" {
+		nodeName = endpointName
+	}
+	return nodeName + " · " + shortProtocol(kind)
+}
+
+func shortProtocol(kind string) string {
+	switch kind {
+	case "hysteria":
+		return "Hy2"
+	case "olcrtc":
+		return "olcRTC"
+	default:
+		if kind == "" {
+			return "VPN"
+		}
+		return kind
+	}
+}
+
+// withServerLabel makes every URI carry a distinct, human-readable name. The
+// olcrtc driver takes its label from the endpoint config (the MIMO field), so
+// two rooms would otherwise show the same name in a client that ignores
+// ##name metadata.
+func withServerLabel(uri, kind, name string) string {
+	switch kind {
+	case "olcrtc":
+		if i := strings.LastIndex(uri, "$"); i >= 0 {
+			return uri[:i+1] + name
+		}
+		return uri + "$" + name
+	default:
+		if i := strings.Index(uri, "#"); i >= 0 {
+			return uri[:i+1] + name
+		}
+		return uri + "#" + name
+	}
+}
+
+// Fingerprint is the stable device fingerprint: client family plus platform,
+// with versions stripped. Bytes are accounted per account key anyway, so an
+// ephemeral IP or a version bump must not split one phone into many rows.
+func Fingerprint(userAgent string) string {
+	sum := sha256.Sum256([]byte(UAFamily(userAgent) + "|" + UAPlatform(userAgent)))
+	return hex.EncodeToString(sum[:])
+}
+
+// UAFamily is the client family a User-Agent names, version removed.
+func UAFamily(ua string) string {
+	low := strings.ToLower(strings.TrimSpace(ua))
+	if low == "" {
+		return "unknown"
+	}
+	families := []struct{ needle, family string }{
+		{"ghostlane", "ghostlane"},
+		{"hysteria", "hysteria"},
+		{"olcrtc", "olcrtc"},
+		{"happ", "happ"},
+		{"v2rayng", "v2rayng"},
+		{"v2rayn", "v2rayn"},
+		{"nekobox", "nekobox"},
+		{"shadowrocket", "shadowrocket"},
+		{"streisand", "streisand"},
+		{"sing-box", "sing-box"},
+		{"mihomo", "mihomo"},
+		{"clash", "clash"},
+		{"curl", "curl"},
+		{"wget", "wget"},
+		{"mozilla", "browser"},
+	}
+	for _, f := range families {
+		if strings.Contains(low, f.needle) {
+			return f.family
+		}
+	}
+	token := low
+	if i := strings.IndexAny(token, "/ "); i > 0 {
+		token = token[:i]
+	}
+	token = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return -1
+	}, token)
+	if token == "" {
+		return "unknown"
+	}
+	return token
+}
+
+// UAPlatform is the OS family the User-Agent names, if any.
+func UAPlatform(ua string) string {
+	low := strings.ToLower(ua)
+	switch {
+	case strings.Contains(low, "android"):
+		return "android"
+	case strings.Contains(low, "iphone"), strings.Contains(low, "ipad"), strings.Contains(low, "ios"):
+		return "ios"
+	case strings.Contains(low, "windows"):
+		return "windows"
+	case strings.Contains(low, "mac os"), strings.Contains(low, "macos"), strings.Contains(low, "darwin"):
+		return "macos"
+	case strings.Contains(low, "linux"):
+		return "linux"
+	default:
+		return "unknown"
+	}
+}
+
+// CleanUserAgent keeps the raw header safe for display and bounded in size.
+func CleanUserAgent(ua string) string {
+	ua = strings.TrimSpace(ua)
+	ua = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, ua)
+	ua = strings.Join(strings.Fields(ua), " ")
+	if len(ua) > 255 {
+		ua = ua[:255]
+	}
+	return ua
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// OnlineSince is the timestamp after which a fetch means "active now".
 func OnlineSince() int64 { return time.Now().Add(-OnlineWindow).Unix() }
 
 func (s *Service) owned(ctx context.Context, actor *user.User, id int64) (*subscription.Subscription, error) {
@@ -274,31 +595,94 @@ func (s *Service) owned(ctx context.Context, actor *user.User, id int64) (*subsc
 	return sub, nil
 }
 
+// Client renders the whole subscription as one importable list.
+func (s *Service) Client(ctx context.Context, sub *subscription.Subscription) (protocol.Client, error) {
+	feed, err := s.BuildFeed(ctx, sub, time.Now().Unix())
+	if err != nil {
+		return protocol.Client{}, err
+	}
+	client := protocol.Client{ConfigName: "subscription.txt", ConfigBody: feed.Body(false)}
+	if len(feed.Servers) > 0 {
+		client.URI = feed.Servers[0].URI
+	}
+	return client, nil
+}
+
+// Rotate issues a fresh token and forgets the devices that used the old one.
+func (s *Service) Rotate(ctx context.Context, actor *user.User, id int64) (string, error) {
+	sub, err := s.owned(ctx, actor, id)
+	if err != nil {
+		return "", err
+	}
+	token, err := crypto.NewToken(18)
+	if err != nil {
+		return "", err
+	}
+	if err := subscription.RotateToken(ctx, sub.ID, token); err != nil {
+		return "", err
+	}
+	if err := device.DeleteBySubscription(ctx, sub.ID); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// Toggle turns a subscription on or off.
+func (s *Service) Toggle(ctx context.Context, actor *user.User, id int64, enabled bool) error {
+	sub, err := s.owned(ctx, actor, id)
+	if err != nil {
+		return err
+	}
+	return subscription.SetEnabled(ctx, sub.ID, enabled)
+}
+
+// Revoke disables a subscription for good.
+func (s *Service) Revoke(ctx context.Context, actor *user.User, id int64) error {
+	sub, err := s.owned(ctx, actor, id)
+	if err != nil {
+		return err
+	}
+	return subscription.Revoke(ctx, sub.ID)
+}
+
+// Delete removes a subscription and its history.
+func (s *Service) Delete(ctx context.Context, actor *user.User, id int64) error {
+	sub, err := s.owned(ctx, actor, id)
+	if err != nil {
+		return err
+	}
+	return subscription.Delete(ctx, sub.ID)
+}
+
 func (s *Service) views(ctx context.Context, subs []*subscription.Subscription) ([]*View, error) {
-	endpoints := make(map[int64]*endpoint.Endpoint, 4)
 	since := OnlineSince()
 	out := make([]*View, 0, len(subs))
 	for _, sub := range subs {
-		ep, ok := endpoints[sub.EndpointID]
-		if !ok {
-			var err error
-			ep, err = endpoint.GetByID(ctx, sub.EndpointID)
-			if err != nil {
-				return nil, err
+		devices, err := device.ListBySubscription(ctx, sub.ID)
+		if err != nil {
+			return nil, err
+		}
+		count, err := device.CountBySubscription(ctx, sub.ID)
+		if err != nil {
+			return nil, err
+		}
+		online := false
+		for _, d := range devices {
+			if d.LastSeenUnix >= since {
+				online = true
+				break
 			}
-			endpoints[sub.EndpointID] = ep
 		}
 		out = append(out, &View{
-			Sub: sub, EndpointName: ep.Name, Protocol: ep.Protocol,
-			Online: sub.Enabled && sub.LastSeenUnix >= since,
+			Sub: sub, Devices: devices, DeviceCount: count, Online: sub.Enabled && online,
 		})
 	}
 	return out, nil
 }
 
-// attachClients fills the importable form of every view. Список устройств
-// маленький (по лимиту на аккаунт), поэтому расшифровка на лету дешевле, чем
-// отдельный запрос из каждого экрана.
+// attachClients fills the importable form of every view. The account count is
+// bounded by the number of users, and the screens that call it are the
+// account's own pages.
 func (s *Service) attachClients(ctx context.Context, views []*View) error {
 	for _, view := range views {
 		client, err := s.Client(ctx, view.Sub)
@@ -306,8 +690,16 @@ func (s *Service) attachClients(ctx context.Context, views []*View) error {
 			return err
 		}
 		view.Client = client
+		view.EndpointName = "все серверы"
+		view.Protocol = "olcrtc + hysteria2"
 	}
 	return nil
 }
 
-func defaultLabel(n int64) string { return fmt.Sprintf("Устройство %d", n+1) }
+// DeviceAddress is the last address a device fetched from, safe to show.
+func DeviceAddress(raw string) string {
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return host
+	}
+	return raw
+}

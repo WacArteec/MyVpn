@@ -43,6 +43,7 @@ const (
 	ActionSubCreate      = "subscription.create"
 	ActionSubToggle      = "subscription.toggle"
 	ActionSubRevoke      = "subscription.revoke"
+	ActionSubRotate      = "subscription.rotate"
 	ActionSubDelete      = "subscription.delete"
 	ActionTelegramLink   = "telegram.link"
 	ActionTelegramUnlink = "telegram.unlink"

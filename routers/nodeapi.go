@@ -137,11 +137,11 @@ func (h *Handlers) nodeEndpointConfig(ctx context.Context, ep *endpoint.Endpoint
 	if err != nil {
 		return nodeapi.EndpointConfig{}, fmt.Errorf("endpoint %d: %w", ep.ID, err)
 	}
-	subs, err := subscription.ListEnabledByEndpoint(ctx, ep.ID)
+	subs, err := subscription.ListEnabled(ctx)
 	if err != nil {
-		return nodeapi.EndpointConfig{}, fmt.Errorf("list subscriptions of endpoint %d: %w", ep.ID, err)
+		return nodeapi.EndpointConfig{}, fmt.Errorf("list subscriptions for endpoint %d: %w", ep.ID, err)
 	}
-	creds, err := h.nodeCredentials(subs, driver)
+	creds, err := h.nodeCredentials(ctx, subs, ep.ID, driver)
 	if err != nil {
 		return nodeapi.EndpointConfig{}, err
 	}
@@ -168,20 +168,23 @@ type nodeCredentialSet struct {
 	Wire   []nodeapi.Credential
 }
 
-// nodeCredentials opens the secrets of the endpoint's subscriptions.
-func (h *Handlers) nodeCredentials(subs []*subscription.Subscription, driver protocol.Driver) (nodeCredentialSet, error) {
+// nodeCredentials opens the per-endpoint secret of every subscription. The
+// secret is not shared: olcrtc binds its key into the URI, so each room has its
+// own key and the engine would refuse to start without one.
+func (h *Handlers) nodeCredentials(ctx context.Context, subs []*subscription.Subscription, endpointID int64, driver protocol.Driver) (nodeCredentialSet, error) {
 	set := nodeCredentialSet{
 		Server: make([]protocol.Credential, 0, len(subs)),
 		Wire:   make([]nodeapi.Credential, 0, len(subs)),
 	}
 	for _, sub := range subs {
-		secret, err := h.Keyring.Open(sub.SecretEnc, sub.KeyID)
+		secret, err := h.Subs.CredentialsFor(ctx, sub.ID, endpointID)
 		if err != nil {
-			return nodeCredentialSet{}, fmt.Errorf("open secret of subscription %d: %w", sub.ID, err)
+			return nodeCredentialSet{}, fmt.Errorf("open credential of subscription %d endpoint %d: %w", sub.ID, endpointID, err)
 		}
-		set.Server = append(set.Server, protocol.Credential{Token: sub.Token, Secret: secret, Label: sub.Label})
+		label := fmt.Sprintf("account %d", sub.UserID)
+		set.Server = append(set.Server, protocol.Credential{Token: sub.Token, Secret: secret, Label: label})
 		set.Wire = append(set.Wire, nodeapi.Credential{
-			Token: sub.Token, KeyID: driver.KeyID(secret), Secret: secret, Label: sub.Label,
+			Token: sub.Token, KeyID: driver.KeyID(secret), Secret: secret, Label: label,
 		})
 	}
 	return set, nil
@@ -359,9 +362,9 @@ func (h *Handlers) applyUsageSample(ctx context.Context, owner *node.Node, sampl
 	if err != nil {
 		return fmt.Errorf("load subscription by token: %w", err)
 	}
-	if sub.EndpointID != ep.ID {
-		return nil
-	}
+	// One account subscription is served by every endpoint, so a sample is
+	// valid for any endpoint the reporting node owns; the node check above is
+	// what keeps one node from booking another one's traffic.
 	at := sampleAt(sample.At, now)
 	// Леджер в базе, а не в памяти: ретрай батча после перезапуска панели
 	// обязан остаться безобидным, иначе трафик посчитается дважды.

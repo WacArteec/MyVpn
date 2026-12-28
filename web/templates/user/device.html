@@ -1,15 +1,20 @@
 {{define "content"}}
-<section class="page-head"><div><p class="sub"><a href="/devices">Устройства</a> / подключение</p><h1>{{.View.Sub.Label}}</h1><p class="sub">{{.View.EndpointName}} · {{.View.Protocol}} · {{if .View.Online}}активно{{else}}не в сети{{end}}</p></div></section>
+<section class="page-head">
+  <div><p class="sub"><a href="/devices">Подписка</a> / детали</p><h1>{{.View.Sub.DeviceName}}</h1><p class="sub">{{if .View.Online}}есть активные устройства{{else}}запросов пока нет{{end}} · устройств: {{.View.DeviceCount}}</p></div>
+</section>
 <div class="grid cols-2">
-<section class="card"><div class="card-head"><h2>Настроить подключение</h2></div><div class="card-body stack">
-{{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код конфигурации для {{.View.Sub.Label}}">{{end}}
-{{if .Client.URI}}<div class="field"><label for="device-uri">URI для приложения</label><div class="copy-wrap"><textarea class="input mono" id="device-uri" rows="3" readonly>{{.Client.URI}}</textarea><button class="btn sm" type="button" data-copy="#device-uri">Копировать</button></div></div>{{end}}
-{{if .Client.ConfigBody}}<div class="field"><label for="device-yaml">{{.Client.ConfigName}}</label><div class="copy-wrap"><textarea class="input mono" id="device-yaml" rows="10" readonly>{{.Client.ConfigBody}}</textarea><button class="btn sm" type="button" data-copy="#device-yaml">Копировать</button></div></div>{{end}}
+<section class="card"><div class="card-head"><h2>Подключение</h2></div><div class="card-body stack">
+  {{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код подписки">{{end}}
+  <div class="field"><label for="device-sub">Ссылка подписки</label><div class="copy-wrap"><textarea class="input mono" id="device-sub" rows="3" readonly>{{.SubURL}}</textarea><button class="btn sm" type="button" data-copy="#device-sub">Копировать</button></div></div>
+  <p class="dim small">Клиент получает все серверы и оба протокола. Одна и та же ссылка работает на всех ваших устройствах.</p>
 </div></section>
-<section class="card"><div class="card-head"><h2>Трафик и действия</h2></div><div class="card-body stack"><div class="stat"><span class="stat-label">Передано</span><strong class="stat-value">↑ {{bytes .TrafficUp}}</strong><span class="stat-hint">↓ {{bytes .TrafficDown}}</span></div>
-{{if and .View.Sub.Enabled (eq .View.Sub.RevokedUnix 0)}}<form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="off"><button class="btn" type="submit">Выключить</button></form>{{else if eq .View.Sub.RevokedUnix 0}}<form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="on"><button class="btn" type="submit">Включить</button></form>{{end}}
-{{if eq .View.Sub.RevokedUnix 0}}<form method="post" action="/devices/{{.View.Sub.ID}}/revoke" data-confirm="Отозвать ключ? Это действие нельзя отменить."><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn danger" type="submit">Отозвать ключ</button></form>{{end}}
-<form method="post" action="/devices/{{.View.Sub.ID}}/delete" data-confirm="Удалить устройство и историю трафика?"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn ghost" type="submit">Удалить устройство</button></form>
+<section class="card"><div class="card-head"><h2>Трафик и действия</h2></div><div class="card-body stack">
+  <div class="stat"><span class="stat-label">Передано по аккаунту</span><strong class="stat-value">↑ {{bytes .TrafficUp}}</strong><span class="stat-hint">↓ {{bytes .TrafficDown}}</span></div>
+  {{if and .View.Sub.Enabled (eq .View.Sub.RevokedUnix 0)}}<form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="off"><button class="btn" type="submit">Выключить</button></form>{{else if eq .View.Sub.RevokedUnix 0}}<form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="on"><button class="btn" type="submit">Включить</button></form>{{end}}
+  <form method="post" action="/devices/{{.View.Sub.ID}}/revoke" data-confirm="Перевыпустить ссылку? Старая перестанет работать."><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn danger" type="submit">Перевыпустить ссылку</button></form>
 </div></section></div>
+<section class="card"><div class="card-head"><h2>Устройства</h2><span class="badge plain">{{len .View.Devices}}</span></div>
+{{if .View.Devices}}<div class="card-body tight"><table class="table"><thead><tr><th>Клиент</th><th>User-Agent</th><th>IP</th><th>Последний запрос</th><th>Запросов</th></tr></thead><tbody>{{range .View.Devices}}<tr><td data-label="Клиент"><strong>{{.Label}}</strong></td><td data-label="User-Agent" class="mono small">{{default .UAText "—"}}</td><td data-label="IP" class="mono small">{{default .LastIP "—"}}</td><td data-label="Последний запрос">{{ago .LastSeenUnix}}</td><td data-label="Запросов">{{.Requests}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Устройств пока нет.</p></div>{{end}}
+</section>
 <section class="card"><div class="card-head"><h2>Последние сессии</h2></div>{{if .Sessions}}<div class="card-body tight"><table class="table"><thead><tr><th>Начало</th><th>Последняя активность</th><th>Трафик</th><th>Адрес</th></tr></thead><tbody>{{range .Sessions}}<tr><td data-label="Начало">{{dateFull .StartedUnix}}</td><td data-label="Активность">{{dateFull .LastUnix}}</td><td data-label="Трафик">↑ {{bytes .Up}} · ↓ {{bytes .Down}}</td><td data-label="Адрес" class="mono">{{default .Remote "—"}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Сессий пока нет.</p></div>{{end}}</section>
 {{end}}

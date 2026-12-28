@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
-	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 	subservice "git.cu3rd.ru/cu3rd/vpn/services/subscription"
 
 	"github.com/go-chi/chi/v5"
@@ -18,14 +17,16 @@ import (
 func init() { RegisterMount(mountSubscriptionPublic) }
 
 // mountSubscriptionPublic serves the public subscription URL: the token in the
-// path is the credential, so no session is involved. Only the rendering of an
-// already minted credential is exposed; minting, listing and revocation stay
-// behind the login.
+// path is the credential, so no session is involved. One token renders every
+// enabled endpoint of every node, and the fetch is what records the device.
 func mountSubscriptionPublic(h *Handlers, r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(h.limitPublic)
-		r.Get("/s/{token}", h.subscriptionConfig)
-		r.Get("/s/{token}/link", h.subscriptionLink)
+		r.Get("/s/{token}", h.subscriptionFeed)
+		// /link used to be the URI-only form. It is now the same mixed body so
+		// old links keep working; a client that wants one URI still finds the
+		// first line usable.
+		r.Get("/s/{token}/link", h.subscriptionFeed)
 	})
 }
 
@@ -49,46 +50,23 @@ func (h *Handlers) limitPublic(next http.Handler) http.Handler {
 	})
 }
 
-// subscriptionConfig answers GET /s/{token} with the client configuration file
-// (the same YAML `vpn admin sub` prints).
-func (h *Handlers) subscriptionConfig(w http.ResponseWriter, r *http.Request) {
-	client, ok := h.resolvePublicToken(w, r)
-	if !ok {
-		return
-	}
-	if client.ConfigBody == "" {
-		// The credential is live, but its protocol has nothing to write to a
-		// file; the URI form on /link is the usable import.
-		writePlain(w, http.StatusNotFound, "configuration not available\n")
-		return
-	}
-	writePlain(w, http.StatusOK, client.ConfigBody)
-}
-
-// subscriptionLink answers GET /s/{token}/link with the import URI.
-func (h *Handlers) subscriptionLink(w http.ResponseWriter, r *http.Request) {
-	client, ok := h.resolvePublicToken(w, r)
-	if !ok {
-		return
-	}
-	if client.URI == "" {
-		writePlain(w, http.StatusNotFound, "link not available\n")
-		return
-	}
-	writePlain(w, http.StatusOK, client.URI+"\n")
-}
-
-// resolvePublicToken turns the path token into a rendered client config, or
-// answers the request itself. Unknown, disabled, revoked, malformed and
-// orphaned tokens are one and the same 404: the route must not confirm that a
-// token exists.
-func (h *Handlers) resolvePublicToken(w http.ResponseWriter, r *http.Request) (protocol.Client, bool) {
-	client, err := h.Subs.PublicClient(r.Context(), chi.URLParam(r, "token"))
+// subscriptionFeed answers both public routes with the mixed server list.
+func (h *Handlers) subscriptionFeed(w http.ResponseWriter, r *http.Request) {
+	userAgent := r.UserAgent()
+	feed, _, err := h.Subs.PublicFeed(r.Context(), chi.URLParam(r, "token"), userAgent, clientIP(r))
 	if err != nil {
-		h.publicClientError(w, r, err)
-		return protocol.Client{}, false
+		h.publicFeedError(w, r, err)
+		return
 	}
-	return client, true
+	// The whole body is rendered before the first byte is written: a template
+	// or driver failure must be a clean 404/500, not half a list.
+	body := feed.Body(subservice.IsGhostlane(userAgent))
+	head := w.Header()
+	// Headers carry the same metadata for clients that read them instead of
+	// the # fields (Ghostlane does): title and refresh interval.
+	head.Set("Profile-Title", feed.Name)
+	head.Set("Profile-Update-Interval", "10")
+	writePlain(w, http.StatusOK, body)
 }
 
 // writePlain writes a text response with the headers a bearer-URL resource
@@ -102,9 +80,9 @@ func writePlain(w http.ResponseWriter, status int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
-// publicClientError maps a resolve failure to a response. It logs the reason
+// publicFeedError maps a resolve failure to a response. It logs the reason
 // without the token: the token is the credential and must never reach a log.
-func (h *Handlers) publicClientError(w http.ResponseWriter, r *http.Request, err error) {
+func (h *Handlers) publicFeedError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, subservice.ErrTokenNotFound) {
 		writePlain(w, http.StatusNotFound, "not found\n")
 		return

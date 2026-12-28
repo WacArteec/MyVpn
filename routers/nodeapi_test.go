@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/credential"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/migrations"
@@ -20,6 +21,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
 	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
+	subservice "git.cu3rd.ru/cu3rd/vpn/services/subscription"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
@@ -72,13 +74,16 @@ func newNodeFixture(t *testing.T) *nodeFixture {
 	sealed, keyID, err := keyring.Seal(fixturePlainSecret)
 	require.NoError(t, err, "не удалось запечатать секрет подписки")
 	sub, err := subscription.Create(ctx, &subscription.Subscription{
-		UserID: 1, EndpointID: ep.ID, Label: "test device", SecretEnc: sealed, KeyID: keyID,
-		Token: fixtureToken,
+		UserID: 1, Token: fixtureToken,
 	})
 	require.NoError(t, err, "не удалось создать подписку")
+	_, err = credential.Create(ctx, &credential.Credential{
+		SubscriptionID: sub.ID, EndpointID: ep.ID, SecretEnc: sealed, KeyID: keyID,
+	})
+	require.NoError(t, err, "не удалось создать креденшел эндпоинта")
 
 	router := chi.NewRouter()
-	mountNodeAPI(&Handlers{Keyring: keyring}, router)
+	mountNodeAPI(&Handlers{Keyring: keyring, Subs: subservice.New(keyring)}, router)
 	return &nodeFixture{
 		ctx: ctx, router: router, keyring: keyring, node: owner, nodeToken: token,
 		endpoint: ep, sub: sub,

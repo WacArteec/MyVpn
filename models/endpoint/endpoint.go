@@ -150,22 +150,9 @@ func ForgetState(ctx context.Context, nodeID int64) error {
 	return err
 }
 
-// Delete removes an endpoint and the subscriptions that pointed at it.
+// Delete removes an endpoint. Subscriptions are per account now, not per
+// endpoint, so deleting one endpoint must not touch an account credential.
 func Delete(ctx context.Context, id int64) error {
-	return db.WithTx(ctx, func(ctx context.Context) error {
-		if _, err := db.GetEngine(ctx).Where("endpoint_id = ?", id).Delete(new(subscriptionRef)); err != nil {
-			return err
-		}
-		_, err := db.GetEngine(ctx).ID(id).Delete(new(Endpoint))
-		return err
-	})
+	_, err := db.GetEngine(ctx).ID(id).Delete(new(Endpoint))
+	return err
 }
-
-// subscriptionRef is the minimal shape of the subscriptions table this package
-// needs to cascade an endpoint deletion without importing that package.
-type subscriptionRef struct {
-	ID         int64 `xorm:"pk autoincr"`
-	EndpointID int64 `xorm:"INDEX NOT NULL"`
-}
-
-func (subscriptionRef) TableName() string { return "subscriptions" }

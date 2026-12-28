@@ -1,9 +1,54 @@
 {{define "content"}}
-<section class="page-head"><div><h1>Устройства</h1><p class="sub">Ваши VPN-подключения и их параметры</p></div></section>
-<section class="card" id="new-device"><div class="card-head"><h2>Создать устройство</h2></div><div class="card-body">
-  {{if .Endpoints}}<form class="inline-form" method="post" action="/devices"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="field"><label for="endpoint">Конфигурация</label><select class="select" id="endpoint" name="endpoint_id" required>{{range .Endpoints}}<option value="{{.ID}}">{{.Name}} · {{.Protocol}}</option>{{end}}</select></div><div class="field"><label for="label">Название (необязательно)</label><input class="input" id="label" name="label" maxlength="64" placeholder="Телефон"></div><button class="btn primary" type="submit">Создать</button></form>{{else}}<p class="dim">Пока нет доступных конфигураций.</p>{{end}}
-</div></section>
-<section class="card"><div class="card-head"><h2>Мои устройства</h2><span class="badge plain">{{len .Devices}}</span></div>
-{{if .Devices}}<div class="card-body tight"><table class="table"><thead><tr><th>Устройство</th><th>Конфигурация</th><th>Состояние</th><th>Трафик</th><th></th></tr></thead><tbody>{{range .Devices}}<tr><td data-label="Устройство"><a href="/devices/{{.Sub.ID}}">{{.Sub.Label}}</a><div class="faint small">{{date .Sub.CreatedUnix}}</div></td><td data-label="Конфигурация">{{.EndpointName}}<div class="faint small">{{.Protocol}}</div></td><td data-label="Состояние">{{if and .Sub.Enabled (eq .Sub.RevokedUnix 0)}}{{if .Online}}<span class="badge on">Онлайн</span>{{else}}<span class="badge off">Офлайн</span>{{end}}{{else if ne .Sub.RevokedUnix 0}}<span class="badge err">Отозвано</span>{{else}}<span class="badge off">Выключено</span>{{end}}</td><td data-label="Трафик">↑ {{bytes .Sub.BytesUp}}<br>↓ {{bytes .Sub.BytesDown}}</td><td class="actions" data-label="Действие"><a class="btn ghost sm" href="/devices/{{.Sub.ID}}">Открыть</a></td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><div class="empty"><p class="empty-title">Устройств пока нет</p><p class="empty-hint">Создайте устройство выше, чтобы подключиться.</p></div></div>{{end}}
+<section class="page-head">
+  <div><h1>Подписка и устройства</h1><p class="sub">Одна ссылка на аккаунт; устройства определяются по User-Agent при каждом запросе</p></div>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>Ссылка подписки</h2>{{if .View.Online}}<span class="badge on">активна</span>{{else}}<span class="badge off">нет запросов</span>{{end}}</div>
+  <div class="card-body stack">
+    <div class="field">
+      <label for="sub-link">Ссылка</label>
+      <div class="copy-wrap">
+        <div class="input mono uri-box" id="sub-link" role="textbox" aria-readonly="true">{{.SubURL}}</div>
+        <button class="btn sm" type="button" data-copy="#sub-link">Скопировать</button>
+      </div>
+    </div>
+    {{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код подписки">{{end}}
+    <p class="dim small">Трафик учитывается по аккаунту: движки считают байты по ключу подписки, не по устройству. Здесь видно, кто и когда забирал список серверов.</p>
+    <div class="btn-row">
+      {{if .View.Sub.Enabled}}
+      <form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="off"><button class="btn" type="submit">Выключить подписку</button></form>
+      {{else if eq .View.Sub.RevokedUnix 0}}
+      <form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="on"><button class="btn" type="submit">Включить подписку</button></form>
+      {{end}}
+      <form method="post" action="/devices/rotate" data-confirm="Перевыпустить ссылку? Старая сразу перестанет работать, список устройств обнулится.">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button class="btn danger" type="submit">Отозвать и перевыпустить</button>
+      </form>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>Устройства</h2><span class="badge plain">{{len .View.Devices}}</span></div>
+  {{if .View.Devices}}
+  <div class="card-body tight">
+    <table class="table">
+      <thead><tr><th>Клиент</th><th>User-Agent</th><th>IP</th><th>Первый раз</th><th>Последний раз</th><th>Запросов</th></tr></thead>
+      <tbody>{{range .View.Devices}}
+        <tr>
+          <td data-label="Клиент"><strong>{{.Label}}</strong><div class="faint small">отпечаток {{.UAHash}}</div></td>
+          <td data-label="User-Agent" class="mono small">{{default .UAText "—"}}</td>
+          <td data-label="IP" class="mono small">{{default .LastIP "—"}}</td>
+          <td data-label="Первый раз">{{if .FirstSeenUnix}}{{date .FirstSeenUnix}}{{else}}—{{end}}</td>
+          <td data-label="Последний раз">{{if .LastSeenUnix}}{{ago .LastSeenUnix}}{{else}}—{{end}}</td>
+          <td data-label="Запросов">{{.Requests}}</td>
+        </tr>
+      {{end}}</tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="card-body"><div class="empty"><p class="empty-title">Устройств пока нет</p><p class="empty-hint">Откройте ссылку в VPN-клиенте — первый запрос создаст запись устройства.</p></div></div>
+  {{end}}
 </section>
 {{end}}

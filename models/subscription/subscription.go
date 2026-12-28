@@ -1,4 +1,10 @@
-// Package subscription provides device credential persistence.
+// Package subscription provides the account subscription persistence.
+//
+// One account has exactly one subscription: the token is the bearer credential
+// of the public URL, and every enabled endpoint of every node renders from the
+// same account secret. Devices are tracked separately, by User-Agent, in
+// models/device: they share the account token, so traffic is accounted per
+// account, not per device.
 package subscription
 
 import (
@@ -9,23 +15,20 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 )
 
-// Subscription is one device credential: the secret the client imports and the
-// panel tracks. SecretEnc is the protocol secret sealed with the panel key, so
-// a database dump alone does not hand out working tunnels.
+// Subscription is the single access credential of one account.
 type Subscription struct {
-	ID           int64  `xorm:"pk autoincr"`
-	UserID       int64  `xorm:"INDEX NOT NULL"`
-	EndpointID   int64  `xorm:"INDEX NOT NULL"`
-	Label        string `xorm:"VARCHAR(64) NOT NULL"`
-	SecretEnc    string `xorm:"TEXT"`
-	KeyID        string `xorm:"VARCHAR(32) INDEX"`
-	Token        string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
-	Enabled      bool   `xorm:"NOT NULL DEFAULT true"`
-	CreatedUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
-	RevokedUnix  int64  `xorm:"NOT NULL DEFAULT 0"`
-	LastSeenUnix int64  `xorm:"NOT NULL DEFAULT 0"`
-	BytesUp      int64  `xorm:"NOT NULL DEFAULT 0"`
-	BytesDown    int64  `xorm:"NOT NULL DEFAULT 0"`
+	ID     int64  `xorm:"pk autoincr"`
+	UserID int64  `xorm:"UNIQUE NOT NULL"`
+	Token  string `xorm:"VARCHAR(64) NOT NULL UNIQUE"`
+	// The protocol secret is per endpoint now, in models/credential: olcrtc
+	// carries its key inside the URI, so one account needs one secret per
+	// room. The token stays the single bearer credential of the account.
+	Enabled      bool  `xorm:"NOT NULL DEFAULT true"`
+	CreatedUnix  int64 `xorm:"NOT NULL DEFAULT 0"`
+	RevokedUnix  int64 `xorm:"NOT NULL DEFAULT 0"`
+	LastSeenUnix int64 `xorm:"NOT NULL DEFAULT 0"`
+	BytesUp      int64 `xorm:"NOT NULL DEFAULT 0"`
+	BytesDown    int64 `xorm:"NOT NULL DEFAULT 0"`
 }
 
 func init() { db.RegisterModel(new(Subscription)) }
@@ -42,10 +45,15 @@ func (e ErrSubscriptionNotExist) Error() string {
 
 func (e ErrSubscriptionNotExist) Unwrap() error { return db.ErrNotExist }
 
-// Create stores a new subscription.
+// DeviceName is the human label of the account subscription in places that
+// used to show a per-device label (the bot and the session table).
+func (s *Subscription) DeviceName() string { return fmt.Sprintf("Подписка #%d", s.ID) }
+
+// Create stores the account subscription. The unique user_id index is the
+// invariant: a second row for one account is a bug, not a feature.
 func Create(ctx context.Context, s *Subscription) (*Subscription, error) {
-	if s.UserID <= 0 || s.EndpointID <= 0 || s.Token == "" {
-		return nil, fmt.Errorf("user, endpoint and token are required: %w", db.ErrInvalidArgument)
+	if s.UserID <= 0 || s.Token == "" {
+		return nil, fmt.Errorf("user and token are required: %w", db.ErrInvalidArgument)
 	}
 	now := time.Now().Unix()
 	s.CreatedUnix, s.Enabled = now, true
@@ -68,6 +76,19 @@ func GetByID(ctx context.Context, id int64) (*Subscription, error) {
 	return s, nil
 }
 
+// GetByUser returns the account's subscription or ErrSubscriptionNotExist.
+func GetByUser(ctx context.Context, userID int64) (*Subscription, error) {
+	s := new(Subscription)
+	has, err := db.GetEngine(ctx).Where("user_id = ?", userID).Get(s)
+	if err != nil {
+		return nil, err
+	}
+	if !has {
+		return nil, ErrSubscriptionNotExist{}
+	}
+	return s, nil
+}
+
 // GetByToken returns the subscription behind a public subscription token.
 func GetByToken(ctx context.Context, token string) (*Subscription, error) {
 	s := new(Subscription)
@@ -81,35 +102,7 @@ func GetByToken(ctx context.Context, token string) (*Subscription, error) {
 	return s, nil
 }
 
-// ListByUser returns the user's subscriptions, newest first.
-func ListByUser(ctx context.Context, userID int64) ([]*Subscription, error) {
-	items := make([]*Subscription, 0, 8)
-	if err := db.GetEngine(ctx).Where("user_id = ?", userID).OrderBy("id DESC").Find(&items); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-// ListEnabledByEndpoint returns the live credentials an endpoint must serve.
-func ListEnabledByEndpoint(ctx context.Context, endpointID int64) ([]*Subscription, error) {
-	items := make([]*Subscription, 0, 16)
-	err := db.GetEngine(ctx).Where("endpoint_id = ? AND enabled = ?", endpointID, true).OrderBy("id").Find(&items)
-	if err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-// ListByEndpoint returns every credential of an endpoint, revoked included.
-func ListByEndpoint(ctx context.Context, endpointID int64) ([]*Subscription, error) {
-	items := make([]*Subscription, 0, 16)
-	if err := db.GetEngine(ctx).Where("endpoint_id = ?", endpointID).OrderBy("id").Find(&items); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-// List returns a page of subscriptions with the owner login, newest first.
+// List returns a page of subscriptions, newest first.
 func List(ctx context.Context, offset, limit int) ([]*Subscription, int64, error) {
 	items := make([]*Subscription, 0, limit)
 	total, err := db.GetEngine(ctx).OrderBy("id DESC").Limit(limit, offset).FindAndCount(&items)
@@ -119,52 +112,75 @@ func List(ctx context.Context, offset, limit int) ([]*Subscription, int64, error
 	return items, total, nil
 }
 
-// CountByUser returns how many live subscriptions the user has.
-func CountByUser(ctx context.Context, userID int64) (int64, error) {
-	return db.GetEngine(ctx).Where("user_id = ? AND enabled = ?", userID, true).Count(new(Subscription))
+// ListEnabled returns every live account subscription. Every enabled endpoint
+// serves all of them, so the list is not scoped to one endpoint any more.
+func ListEnabled(ctx context.Context) ([]*Subscription, error) {
+	items := make([]*Subscription, 0, 16)
+	// A revoked row is disabled as well, but the explicit check keeps an old
+	// row inserted by hand from leaking a credential to the engines.
+	err := db.GetEngine(ctx).Where("enabled = ? AND revoked_unix = 0", true).OrderBy("id").Find(&items)
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-// SetEnabled turns a credential on or off without deleting it.
+// CountByUser returns how many subscriptions the account has (0 or 1).
+func CountByUser(ctx context.Context, userID int64) (int64, error) {
+	return db.GetEngine(ctx).Where("user_id = ?", userID).Count(new(Subscription))
+}
+
+// SetEnabled turns a subscription on or off without deleting it.
 func SetEnabled(ctx context.Context, id int64, enabled bool) error {
 	_, err := db.GetEngine(ctx).ID(id).Cols("enabled").Update(&Subscription{Enabled: enabled})
 	return err
 }
 
-// Revoke disables a credential for good: the row stays for the traffic history.
+// RotateToken replaces the bearer token: every old URL stops resolving at
+// once, while the account keeps its secret and traffic history.
+func RotateToken(ctx context.Context, id int64, token string) error {
+	if token == "" {
+		return fmt.Errorf("token is required: %w", db.ErrInvalidArgument)
+	}
+	_, err := db.GetEngine(ctx).ID(id).Cols("token", "revoked_unix", "last_seen_unix").
+		Update(&Subscription{Token: token, RevokedUnix: 0, LastSeenUnix: 0})
+	return err
+}
+
+// Revoke disables the subscription for good.
 func Revoke(ctx context.Context, id int64) error {
 	_, err := db.GetEngine(ctx).ID(id).Cols("enabled", "revoked_unix").
 		Update(&Subscription{Enabled: false, RevokedUnix: time.Now().Unix()})
 	return err
 }
 
-// TouchSeen records that the credential carried traffic at ts.
+// TouchSeen records that the subscription was fetched or carried traffic at ts.
 func TouchSeen(ctx context.Context, id, ts int64) error {
 	_, err := db.GetEngine(ctx).ID(id).Cols("last_seen_unix").Update(&Subscription{LastSeenUnix: ts})
 	return err
 }
 
-// AddBytes adds a traffic delta to the running totals.
+// AddBytes adds a traffic delta to the account totals.
 func AddBytes(ctx context.Context, id, up, down int64) error {
 	_, err := db.GetEngine(ctx).ID(id).Incr("bytes_up", up).Incr("bytes_down", down).Update(new(Subscription))
 	return err
 }
 
-// Delete removes a subscription and its traffic history.
+// Delete removes a subscription and the traffic and device history it owns.
 func Delete(ctx context.Context, id int64) error {
 	return db.WithTx(ctx, func(ctx context.Context) error {
-		if _, err := db.GetEngine(ctx).Where("subscription_id = ?", id).Delete(new(hourRef)); err != nil {
-			return err
-		}
-		if _, err := db.GetEngine(ctx).Where("subscription_id = ?", id).Delete(new(sessionRef)); err != nil {
-			return err
+		for _, ref := range []any{new(hourRef), new(sessionRef), new(sampleRef), new(deviceRef), new(credentialRef)} {
+			if _, err := db.GetEngine(ctx).Where("subscription_id = ?", id).Delete(ref); err != nil {
+				return err
+			}
 		}
 		_, err := db.GetEngine(ctx).ID(id).Delete(new(Subscription))
 		return err
 	})
 }
 
-// hourRef and sessionRef are the minimal shapes of the traffic tables this
-// package needs to cascade a deletion without importing them.
+// The minimal shapes of the tables this package cascades a deletion through;
+// importing their packages would close a cycle.
 type hourRef struct {
 	ID             int64 `xorm:"pk autoincr"`
 	SubscriptionID int64 `xorm:"INDEX NOT NULL"`
@@ -178,3 +194,24 @@ type sessionRef struct {
 }
 
 func (sessionRef) TableName() string { return "sessions" }
+
+type sampleRef struct {
+	ID             int64 `xorm:"pk autoincr"`
+	SubscriptionID int64 `xorm:"UNIQUE(sample_once) NOT NULL"`
+}
+
+func (sampleRef) TableName() string { return "usage_samples" }
+
+type deviceRef struct {
+	ID             int64 `xorm:"pk autoincr"`
+	SubscriptionID int64 `xorm:"INDEX NOT NULL"`
+}
+
+func (deviceRef) TableName() string { return "devices" }
+
+type credentialRef struct {
+	ID             int64 `xorm:"pk autoincr"`
+	SubscriptionID int64 `xorm:"INDEX NOT NULL"`
+}
+
+func (credentialRef) TableName() string { return "subscription_credentials" }
