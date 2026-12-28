@@ -397,9 +397,6 @@ func (s *Service) BuildFeed(ctx context.Context, sub *subscription.Subscription,
 			slog.WarnContext(ctx, "render endpoint for subscription", "endpoint", ep.ID, "error", err)
 			continue
 		}
-		if client.URI == "" {
-			continue
-		}
 		proxy, err := protocol.ProxyOf(driver, protocol.Endpoint{
 			ID: ep.ID, Name: ep.Name, Protocol: ep.Protocol, Config: json.RawMessage(ep.Config),
 		}, protocol.Credential{Token: sub.Token, Secret: secret, Label: name})
@@ -407,8 +404,18 @@ func (s *Service) BuildFeed(ctx context.Context, sub *subscription.Subscription,
 			slog.WarnContext(ctx, "render mihomo proxy of endpoint", "endpoint", ep.ID, "error", err)
 			proxy = nil
 		}
+		// RU-выход за терминирующим TLS не имеет импортируемого URI, но нужен
+		// mihomo-маршрутизации. В URI-фидах такой сервер не показывается, а
+		// здесь остаётся ради прокси; без него отбрасываем эндпоинт целиком.
+		if client.URI == "" && proxy == nil {
+			continue
+		}
+		uri := ""
+		if client.URI != "" {
+			uri = withServerLabel(client.URI, ep.Protocol, name)
+		}
 		feed.Servers = append(feed.Servers, Server{
-			URI:      withServerLabel(client.URI, ep.Protocol, name),
+			URI:      uri,
 			Name:     name,
 			IP:       firstNonEmpty(endpointPublicAddr(ep.Config), nodeAddr[ep.NodeID]),
 			Protocol: ep.Protocol,
@@ -639,8 +646,13 @@ func (s *Service) Client(ctx context.Context, sub *subscription.Subscription) (p
 		return protocol.Client{}, err
 	}
 	client := protocol.Client{ConfigName: "subscription.txt", ConfigBody: feed.Body(false)}
-	if len(feed.Servers) > 0 {
-		client.URI = feed.Servers[0].URI
+	// Первый сервер может быть только YAML-выходом: ссылка для импорта
+	// берётся у первого, который её действительно имеет.
+	for _, server := range feed.Servers {
+		if server.URI != "" {
+			client.URI = server.URI
+			break
+		}
 	}
 	return client, nil
 }

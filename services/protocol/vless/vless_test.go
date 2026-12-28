@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -542,6 +543,90 @@ func TestServerNoneModeHasNoTLS(t *testing.T) {
 				t.Errorf("config mentions reality or vision:\n%s", body)
 			}
 		})
+	}
+}
+
+// Proxy() — единственный источник vless-выхода для mihomo. Reality-выход
+// обязан остаться прежним, а none-выход (RU за терминирующим TLS) — не нести
+// Reality-полей и flow и подключаться к публичному порту.
+func TestProxyRendersMihomoOutbound(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		want   map[string]any
+		absent []string
+	}{
+		{
+			name: "reality",
+			raw:  testEndpoint,
+			want: map[string]any{
+				"type": "vless", "server": "109.120.137.209", "port": 8443,
+				"uuid": testUUID, "network": "tcp", "tls": true, "udp": true,
+				"servername": "cu3rd.ru", "client-fingerprint": "chrome",
+				"flow": "xtls-rprx-vision",
+				"reality-opts": map[string]any{
+					"public-key": testPublicKey, "short-id": "0123456789abcdef",
+				},
+			},
+		},
+		{
+			name: "none за терминирующим TLS",
+			raw:  testEndpointNone,
+			want: map[string]any{
+				"type": "vless", "server": "95.165.87.112", "port": 443,
+				"uuid": testUUID, "network": "tcp", "tls": true, "udp": true,
+				"servername": "ru.vpn.cu3rd.ru", "client-fingerprint": "chrome",
+			},
+			// Vision за прокси не работает, а Reality-полей у такого выхода нет.
+			absent: []string{"reality-opts", "flow"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			proxy, err := Driver{}.Proxy(endpoint(t, test.raw), protocol.Credential{
+				Secret: strings.ToUpper(testUUID), Label: "altu",
+			})
+			if err != nil {
+				t.Fatalf("Proxy: %v", err)
+			}
+			for key, want := range test.want {
+				if got := proxy[key]; !reflect.DeepEqual(got, want) {
+					t.Errorf("%s = %#v, want %#v", key, got, want)
+				}
+			}
+			for _, key := range test.absent {
+				if value, ok := proxy[key]; ok {
+					t.Errorf("%s = %#v, must be absent", key, value)
+				}
+			}
+		})
+	}
+}
+
+// Reality-прокси не изменился ни на байт: режим none добавился рядом.
+func TestProxyRealityMatchesGolden(t *testing.T) {
+	golden, err := os.ReadFile(filepath.Join("testdata", "reality-proxy.json"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	proxy, err := Driver{}.Proxy(endpoint(t, testEndpoint), protocol.Credential{Secret: testUUID})
+	if err != nil {
+		t.Fatalf("Proxy: %v", err)
+	}
+	body, err := json.MarshalIndent(proxy, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal proxy: %v", err)
+	}
+	if want := strings.TrimSpace(string(golden)); string(body) != want {
+		t.Errorf("reality proxy changed:\n got %s\nwant %s", body, want)
+	}
+}
+
+func TestProxyRejectsNonUUIDSecret(t *testing.T) {
+	for _, raw := range []string{testEndpoint, testEndpointNone} {
+		if _, err := (Driver{}).Proxy(endpoint(t, raw), protocol.Credential{Secret: "not-a-uuid"}); err == nil {
+			t.Errorf("Proxy accepted a secret that is not a UUID for %s", raw)
+		}
 	}
 }
 

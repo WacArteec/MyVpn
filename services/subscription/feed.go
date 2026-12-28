@@ -25,6 +25,10 @@ func (f *Feed) Body(ghostlane bool) string {
 func (f *Feed) uriBody() string {
 	var b strings.Builder
 	for _, server := range f.Servers {
+		if server.URI == "" {
+			// Сервер только для YAML-клиентов: URI-фид его не выражает.
+			continue
+		}
 		b.WriteString(server.URI)
 		b.WriteByte('\n')
 	}
@@ -40,6 +44,10 @@ func (f *Feed) documentBody() string {
 	}
 	fmt.Fprintf(&b, "#used: %s\n", humanTraffic(f.Used))
 	for _, server := range f.Servers {
+		if server.URI == "" {
+			// Сервер только для YAML-клиентов: в документе ему нечего показать.
+			continue
+		}
 		b.WriteByte('\n')
 		b.WriteString(server.URI)
 		b.WriteByte('\n')

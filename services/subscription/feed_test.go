@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -71,6 +72,62 @@ func TestIsGhostlane(t *testing.T) {
 	}
 	for _, test := range tests {
 		assert.Equal(t, test.want, IsGhostlane(test.agent), test.agent)
+	}
+}
+
+// RU-выход за терминирующим TLS не имеет импортируемого URI: URI-фиды его
+// не показывают, а mihomo получает прокси и кладёт его в «RU сайты».
+func TestProxyOnlyServerReachesMihomoButNotURIFeeds(t *testing.T) {
+	feed := &Feed{
+		Name: "CU VPN", UpdateUnix: 1700, Refresh: "10m", Used: 2048,
+		Servers: []Server{
+			{
+				URI:  "hysteria2://tok:***@109.120.137.209:18443/?sni=hy.cu3rd.ru&insecure=1#grm_%C2%B7_Hy2",
+				Name: "grm · Hy2", Protocol: "hysteria", Role: "foreign", NodeName: "grm",
+				Proxy: map[string]any{"type": "hysteria2", "server": "109.120.137.209", "port": 18443},
+			},
+			{
+				Name: "CU ru altu", Protocol: "vless", Role: "ru", NodeName: "altu",
+				Proxy: map[string]any{
+					"type": "vless", "server": "95.165.87.112", "port": 443,
+					"uuid": "b2c1f0a4-1111-4a4a-8b8b-000000000002", "network": "tcp",
+					"tls": true, "udp": true, "servername": "ru.vpn.cu3rd.ru",
+					"client-fingerprint": "chrome",
+				},
+			},
+		},
+	}
+
+	body, err := feed.MihomoYAML(mihomoInput())
+	require.NoError(t, err)
+	config := parseMihomo(t, body)
+	assert.Equal(t, []string{"CU ru altu"}, groupByName(t, config, "RU сайты"),
+		"прокси-only RU-сервер обязан попасть в группу «RU сайты»")
+
+	var rendered struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(body), &rendered))
+	require.Len(t, rendered.Proxies, 2)
+	var ru map[string]any
+	for _, proxy := range rendered.Proxies {
+		if proxy["name"] == "CU ru altu" {
+			ru = proxy
+		}
+	}
+	require.NotNil(t, ru, "прокси RU-сервера отсутствует в proxies")
+	assert.Equal(t, true, ru["tls"])
+	assert.Equal(t, "ru.vpn.cu3rd.ru", ru["servername"])
+	assert.Equal(t, 443, ru["port"])
+	assert.NotContains(t, ru, "flow")
+	assert.NotContains(t, ru, "reality-opts")
+
+	// Обычные клиенты получают прежние строки: пустого URI и имени RU-сервера
+	// в документе нет.
+	for _, ghostlane := range []bool{false, true} {
+		uriBody := feed.Body(ghostlane)
+		assert.NotContains(t, uriBody, "CU ru altu")
+		assert.Equal(t, 1, strings.Count(uriBody, "://"), "в URI-фиде остаётся одна строка")
 	}
 }
 
