@@ -3,6 +3,8 @@ package vless
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -14,9 +16,11 @@ type reverseTag struct {
 }
 
 type Cascade struct {
-	UUID    string
-	Proxy   SOCKS
-	Domains []string
+	Resolver    string
+	BlockISPUDP bool
+	UUID        string
+	Proxy       SOCKS
+	Domains     []string
 }
 type SOCKS struct {
 	Address string `json:"address"`
@@ -27,7 +31,28 @@ type SOCKS struct {
 
 var domainLabel = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
+// An IP literal avoids bootstrapping the resolver via the OS.
+func resolverAddress(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	if ip, err := netip.ParseAddr(value); err == nil && ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
+		return ip.String(), nil
+	}
+	u, err := url.Parse(value)
+	if err == nil && u.Scheme == "https" && u.User == nil && u.Host == u.Hostname() && u.Path != "" && u.RawQuery == "" && u.Fragment == "" {
+		if ip, err := netip.ParseAddr(u.Host); err == nil && ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
+			u.Scheme = "https+local"
+			return u.String(), nil
+		}
+	}
+	return "", fmt.Errorf("укажите IPv4 DNS или URL DoH с IPv4 без логина, порта и параметров")
+}
+
 func (p Cascade) Validate() error {
+	if _, err := resolverAddress(p.Resolver); err != nil {
+		return err
+	}
 	if _, err := parseUUID(p.UUID); err != nil {
 		return err
 	}
@@ -83,15 +108,32 @@ func (p Cascade) Exit(raw json.RawMessage) (protocol.ServerSpec, error) {
 		domains = append(domains, "domain:"+d)
 	}
 	link := obj{"address": host, "port": c.PublicPort, "id": p.UUID, "encryption": "none", "reverse": reverseTag{Tag: "from-ru"}}
+	// Keep domain names intact through routing and SOCKS. Only freedom
+	// resolves non-ISP destinations, after route selection.
+	direct := obj{"protocol": "freedom", "tag": "direct"}
 	cfg := obj{"outbounds": []obj{
 		{"protocol": "blackhole", "tag": "block"},
 		{"protocol": "vless", "tag": "link", "settings": link, "streamSettings": stream},
-		{"protocol": "freedom", "tag": "direct"},
+		direct,
 		{"protocol": "socks", "tag": "isp", "settings": p.Proxy},
-	}, "routing": obj{"rules": []obj{
-		{"type": "field", "inboundTag": []string{"from-ru"}, "domain": domains, "outboundTag": "isp"},
-		{"type": "field", "inboundTag": []string{"from-ru"}, "outboundTag": "direct"},
-	}}}
+	}}
+	var rules []obj
+	if p.Resolver != "" {
+		resolver, err := resolverAddress(p.Resolver)
+		if err != nil {
+			return protocol.ServerSpec{}, err
+		}
+		cfg["dns"] = obj{"servers": []string{resolver}, "queryStrategy": "UseIPv4", "tag": "exit-dns"}
+		direct["streamSettings"] = obj{"sockopt": obj{"domainStrategy": "ForceIPv4"}}
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"exit-dns"}, "outboundTag": "direct"})
+	}
+	if p.BlockISPUDP {
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"from-ru"}, "domain": domains, "network": "udp", "outboundTag": "block"})
+	}
+	rules = append(rules,
+		obj{"type": "field", "inboundTag": []string{"from-ru"}, "domain": domains, "outboundTag": "isp"},
+		obj{"type": "field", "inboundTag": []string{"from-ru"}, "outboundTag": "direct"})
+	cfg["routing"] = obj{"domainStrategy": "AsIs", "rules": rules}
 	body, err := json.MarshalIndent(cfg, "", "  ")
 	return protocol.ServerSpec{Engine: Engine, ConfigName: ConfigName, ConfigBody: string(body)}, err
 }

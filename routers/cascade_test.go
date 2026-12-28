@@ -31,7 +31,7 @@ func TestCascadeAPI(t *testing.T) {
 	require.NoError(t, endpoint.SetEnabled(ctx, ep.ID, true))
 	uuid, err := vless.NewUUID()
 	require.NoError(t, err)
-	policy := vless.Cascade{UUID: uuid, Proxy: vless.SOCKS{Address: "isp", Port: 1080, User: "lab", Pass: "test-secret"}, Domains: []string{"ai.test"}}
+	policy := vless.Cascade{Resolver: "172.30.251.11", UUID: uuid, Proxy: vless.SOCKS{Address: "isp", Port: 1080, User: "lab", Pass: "test-secret"}, Domains: []string{"ai.test"}}
 	require.Error(t, h.saveCascade(ctx, ep, f.node.ID, policy))
 	require.NoError(t, h.saveCascade(ctx, ep, nl.ID, policy))
 	link, err := cascade.Get(ctx, ep.ID)
@@ -61,6 +61,8 @@ func TestCascadeAPI(t *testing.T) {
 	require.Len(t, exit, 1)
 	out := exit[0]
 	require.True(t, out.ReverseExit)
+	require.Contains(t, out.ConfigBody, "172.30.251.11")
+	require.NotContains(t, ru.ConfigBody, "172.30.251.11")
 	require.Empty(t, out.Credentials)
 	require.Contains(t, out.ConfigBody, uuid)
 	require.Contains(t, out.ConfigBody, "test-secret")
@@ -76,10 +78,15 @@ func TestCascadeAPI(t *testing.T) {
 	if dir := os.Getenv("MYVPN_LAB_OUTPUT"); dir != "" {
 		client, err := (vless.Driver{}).Client(protocol.Endpoint{Config: raw}, protocol.Credential{Secret: ru.Credentials[0].Secret})
 		require.NoError(t, err)
+		policy.Proxy.User, policy.Proxy.Pass = "lab", "test-secret"
+		policy.BlockISPUDP = true
+		policy.Resolver = "https://172.30.251.11/dns-query"
+		require.NoError(t, h.saveCascade(ctx, ep, nl.ID, policy))
 		files := map[string]string{
-			"ru":     strings.ReplaceAll(ru.ConfigBody, nodeapi.StatsPortPlaceholder, "10085"),
-			"nl":     out.ConfigBody,
-			"client": strings.ReplaceAll(client.ConfigBody, "127.0.0.1", "0.0.0.0"),
+			"tcp-only": fetch(token)[0].ConfigBody,
+			"ru":       strings.ReplaceAll(ru.ConfigBody, nodeapi.StatsPortPlaceholder, "10085"),
+			"nl":       out.ConfigBody,
+			"client":   strings.ReplaceAll(client.ConfigBody, "127.0.0.1", "0.0.0.0"),
 		}
 		for name, body := range files {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, name+".json"), []byte(body), 0644))
@@ -98,11 +105,13 @@ func TestCascadeForm(t *testing.T) {
 	ep, err := endpoint.Create(f.ctx, ru.ID, "RU", vless.Kind, vlessEndpointNoneConfig)
 	require.NoError(t, err)
 	path := "/admin/endpoints/" + itoa(ep.ID) + "/cascade"
-	form := url.Values{"exit": {itoa(nl.ID)}, "address": {"isp"}, "port": {"1080"}, "user": {"test"}, "password": {"unique-secret-123"}, "domains": {"ai.test"}}
+	form := url.Values{"resolver": {"https://1.1.1.1/dns-query"}, "block_isp_udp": {"yes"}, "exit": {itoa(nl.ID)}, "address": {"isp"}, "port": {"1080"}, "user": {"test"}, "password": {"unique-secret-123"}, "domains": {"ai.test"}}
 	require.Equal(t, 303, adminForm(t, f, path, form).Code)
 	page := f.do("GET", path, nil, f.sessionCookies(), "")
 	require.Equal(t, 200, page.Code)
 	require.Contains(t, page.Body.String(), "ai.test")
+	require.Contains(t, page.Body.String(), "https://1.1.1.1/dns-query")
+	require.Contains(t, page.Body.String(), `value="yes" checked`)
 	require.NotContains(t, page.Body.String(), "unique-secret-123")
 	form.Set("password", "")
 	form.Set("domains", "new.test")

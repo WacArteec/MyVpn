@@ -146,8 +146,10 @@ func (h *Handlers) adminCascade(w http.ResponseWriter, r *http.Request) {
 			Nodes                       []*node.Node
 			Exit                        int64
 			Address, ProxyUser, Domains string
+			Resolver                    string
+			BlockISPUDP                 bool
 			Port                        int
-		}{h.adminBase(w, r, "Каскад VLESS"), ep, nodes, exit, p.Proxy.Address, p.Proxy.User, strings.Join(p.Domains, "\n"), p.Proxy.Port})
+		}{h.adminBase(w, r, "Каскад VLESS"), ep, nodes, exit, p.Proxy.Address, p.Proxy.User, strings.Join(p.Domains, "\n"), p.Resolver, p.BlockISPUDP, p.Proxy.Port})
 		return
 	}
 	if !h.checkCSRF(w, r) {
@@ -179,6 +181,8 @@ func (h *Handlers) adminCascade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	p.Resolver = strings.TrimSpace(r.PostFormValue("resolver"))
+	p.BlockISPUDP = r.PostFormValue("block_isp_udp") == "yes"
 	p.Proxy = proxy
 	p.Domains = strings.Fields(strings.ToLower(r.PostFormValue("domains")))
 	if err := p.Validate(); err != nil {

@@ -1,10 +1,26 @@
 services:
+  dns-nl:
+    image: python:3.13-alpine
+    command: ["/resolver", "web.test"]
+    volumes: ["${MYVPN_TMP:?}/resolver:/resolver:ro", "${MYVPN_TMP:?}/dns.pem:/dns.pem:ro"]
+    networks:
+      exit:
+        ipv4_address: 172.30.251.11
+  dns-isp:
+    image: python:3.13-alpine
+    command: ["/resolver", "ai.test"]
+    volumes: ["${MYVPN_TMP:?}/resolver:/resolver:ro"]
+    networks:
+      exit:
+        ipv4_address: 172.30.251.12
   client:
     volumes: ["${MYVPN_TMP:?}/client.json:/lab.json:ro"]
   ru:
     volumes: ["${MYVPN_TMP:?}/ru.json:/lab.json:ro"]
   nl:
-    volumes: ["${MYVPN_TMP:?}/nl.json:/lab.json:ro"]
+    environment:
+      SSL_CERT_FILE: /dns.crt
+    volumes: ["${MYVPN_TMP:?}/nl.json:/lab.json:ro", "${MYVPN_TMP:?}/dns.crt:/dns.crt:ro"]
   isp:
     volumes: ["${MYVPN_TMP:?}/isp.json:/lab.json:ro"]
   site:

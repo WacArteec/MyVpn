@@ -16,6 +16,10 @@
 <label>Пароль<input class="input" type="password" name="password" autocomplete="new-password"></label>
 <p class="dim">При смене узла, адреса, порта или логина введите пароль заново. Для прокси без авторизации оставьте оба поля пустыми.</p>
 <label>Домены через SOCKS5, включая поддомены<textarea class="input" rows="8" name="domains" required placeholder="ai.test">{{.Domains}}</textarea></label>
+<h2>DNS и UDP</h2>
+<label>DNS прямого выхода<input class="input" name="resolver" value="{{.Resolver}}" placeholder="https://1.1.1.1/dns-query"></label>
+<p class="dim">Оставьте поле пустым для системного DNS выходного узла. IPv4 задаёт обычный DNS, HTTPS с IPv4 — зашифрованный DoH. При заданном DNS используются только A-записи без перехода на системный DNS. Имена из списка выше разрешает SOCKS5.</p>
+<label><input type="checkbox" name="block_isp_udp" value="yes" {{if .BlockISPUDP}}checked{{end}}> Блокировать UDP для доменов SOCKS5, если прокси работает только с TCP</label>
 <p>Остальной трафик выходит через выбранный узел. При сбое SOCKS5 резервного выхода для этих доменов нет.</p>
 {{if .Exit}}<label><input type="checkbox" name="rotate" value="yes"> Обновить ключ туннеля</label>{{end}}
 <button class="btn primary">Сохранить</button>

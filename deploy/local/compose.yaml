@@ -28,7 +28,7 @@ services:
     networks:
       exit:
         ipv4_address: 172.30.251.10
-        aliases: [ai.test, web.test]
+        aliases: [ai.test, web.test, cold.web.test, cold.ai.test]
   probe:
     image: python:3.13-alpine
     profiles: [test]
