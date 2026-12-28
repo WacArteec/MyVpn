@@ -46,6 +46,11 @@ type ServerSpec struct {
 	ConfigName string
 	// ConfigBody is the rendered engine configuration.
 	ConfigBody string
+	// Env is the extra environment for the engine's own process — the egress
+	// proxy, when the endpoint is configured with one. The agent sets it on the
+	// child only: the value is a secret (a proxy URL may carry credentials) and
+	// belongs in the database, not in the pod's environment.
+	Env map[string]string
 	// KeysFile is the credential list for engines that reload keys on SIGHUP;
 	// empty for engines that take credentials in their config.
 	KeysFile []string

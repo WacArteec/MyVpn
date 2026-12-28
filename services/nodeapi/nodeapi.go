@@ -56,10 +56,14 @@ type EndpointConfig struct {
 	KeysFile   []string `json:"keys_file,omitempty"`
 	// TLSNames asks the agent to mint a self-signed pair carrying these names;
 	// empty means the engine brings its own certificate.
-	TLSNames    []string     `json:"tls_names,omitempty"`
-	StatsAddr   string       `json:"stats_addr"`
-	StatsToken  string       `json:"stats_token,omitempty"`
-	Credentials []Credential `json:"credentials"`
+	TLSNames   []string `json:"tls_names,omitempty"`
+	StatsAddr  string   `json:"stats_addr"`
+	StatsToken string   `json:"stats_token,omitempty"`
+	// Env is extra environment for the engine's own process only (the egress
+	// proxy of an endpoint that cannot reach its service from this zone). It is
+	// a secret: the agent sets it on the child process and never anywhere else.
+	Env         map[string]string `json:"env,omitempty"`
+	Credentials []Credential      `json:"credentials"`
 }
 
 // Credential is one subscription the engine must accept. The secret is in the

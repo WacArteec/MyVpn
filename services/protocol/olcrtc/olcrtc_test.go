@@ -139,3 +139,78 @@ func TestServerRejectsCredentialWithoutSecret(t *testing.T) {
 	_, err := Driver{}.Server(ep, []protocol.Credential{{Token: "a", Label: "битая"}}, protocol.ServerOptions{})
 	assert.Error(t, err)
 }
+
+// Прокси из конфига обязан доехать до агента как окружение движка: без этого
+// olcrtc из зоны, где ktalk закрыт, не поднимется.
+func TestServerPassesEgressProxyAsEnv(t *testing.T) {
+	ep := protocol.Endpoint{
+		ID: 8, Name: "CU ktalk", Protocol: Kind,
+		Config: json.RawMessage(`{"room":"https://centraluniversity.ktalk.ru/tn45vb5adfvc",` +
+			`"https_proxy":"http://user:secret@109.120.137.209:18701",` +
+			`"no_proxy":"localhost,127.0.0.1,.svc,10.0.0.0/8"}`),
+	}
+	spec, err := Driver{}.Server(ep, []protocol.Credential{{Token: "a", Secret: testSecret}}, protocol.ServerOptions{})
+	require.NoError(t, err)
+
+	proxy := "http://user:secret@109.120.137.209:18701"
+	assert.Equal(t, proxy, spec.Env["HTTPS_PROXY"])
+	assert.Equal(t, proxy, spec.Env["HTTP_PROXY"])
+	assert.Equal(t, "localhost,127.0.0.1,.svc,10.0.0.0/8", spec.Env["NO_PROXY"])
+	// Прокси не сериализуется в конфигурацию движка: он живёт в окружении.
+	assert.NotContains(t, spec.ConfigBody, "109.120.137.209")
+}
+
+func TestServerWithoutProxySetsNoEnv(t *testing.T) {
+	ep := protocol.Endpoint{
+		ID: 9, Name: "CU ktalk", Protocol: Kind,
+		Config: json.RawMessage(`{"room":"https://centraluniversity.ktalk.ru/tn45vb5adfvc"}`),
+	}
+	spec, err := Driver{}.Server(ep, []protocol.Credential{{Token: "a", Secret: testSecret}}, protocol.ServerOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, spec.Env)
+}
+
+// Пустое no_proxy рядом с прокси заполняется безопасным набором: узел не должен
+// потерять панель и кластер, если прокси ляжет.
+func TestProxyDefaultsNoProxyToClusterRanges(t *testing.T) {
+	ep := protocol.Endpoint{
+		ID: 10, Name: "CU ktalk", Protocol: Kind,
+		Config: json.RawMessage(`{"room":"https://x.y/z","https_proxy":"http://127.0.0.1:18701"}`),
+	}
+	spec, err := Driver{}.Server(ep, []protocol.Credential{{Token: "a", Secret: testSecret}}, protocol.ServerOptions{})
+	require.NoError(t, err)
+	noProxy := spec.Env["NO_PROXY"]
+	for _, want := range []string{"localhost", "127.0.0.1", ".svc", "10.0.0.0/8"} {
+		assert.Contains(t, noProxy, want)
+	}
+}
+
+func TestValidateConfigChecksProxyFields(t *testing.T) {
+	ok := map[string]string{
+		"http с кредами":     `{"room":"https://x.y/z","https_proxy":"http://u:p@109.120.137.209:18701","no_proxy":"localhost,.svc"}`,
+		"https без порта":    `{"room":"https://x.y/z","https_proxy":"https://proxy.example"}`,
+		"пустой no_proxy":    `{"room":"https://x.y/z","https_proxy":"http://127.0.0.1:18701","no_proxy":""}`,
+		"прокси не задан":    `{"room":"https://x.y/z"}`,
+		"no_proxy без прокс": `{"room":"https://x.y/z","no_proxy":"localhost"}`,
+	}
+	for name, cfg := range ok {
+		t.Run("принимает: "+name, func(t *testing.T) {
+			assert.NoError(t, Driver{}.ValidateConfig(json.RawMessage(cfg)))
+		})
+	}
+
+	bad := map[string]string{
+		"схема socks5":     `{"room":"https://x.y/z","https_proxy":"socks5://127.0.0.1:1080"}`,
+		"относительный":    `{"room":"https://x.y/z","https_proxy":"127.0.0.1:18701"}`,
+		"без хоста":        `{"room":"https://x.y/z","https_proxy":"http://"}`,
+		"пробел в URL":     `{"room":"https://x.y/z","https_proxy":"http://127.0.0.1:18701 bad"}`,
+		"перевод строки":   `{"room":"https://x.y/z","https_proxy":"http://127.0.0.1:1\n2"}`,
+		"длинный no_proxy": `{"room":"https://x.y/z","no_proxy":"` + strings.Repeat("a", maxNoProxyLen+1) + `"}`,
+		"длинный прокси":   `{"room":"https://x.y/z","https_proxy":"http://h:1/` + strings.Repeat("a", maxProxyURLLen) + `"}`,
+	}
+	for name, cfg := range bad {
+		t.Run("отклоняет: "+name, func(t *testing.T) {
+			assert.Error(t, Driver{}.ValidateConfig(json.RawMessage(cfg)))
+		})
+	}
+}

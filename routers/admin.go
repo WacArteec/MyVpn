@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -725,6 +726,18 @@ type adminEndpointForm struct {
 	Name     string
 	Protocol string
 	Config   string
+	// HTTPSProxy и NoProxy — egress-прокси эндпоинта. Они лежат в JSON-конфиге
+	// (в базе), но показываются отдельным полем: в textarea секрет был бы
+	// виден целиком.
+	HTTPSProxy string
+	NoProxy    string
+	// ProxyHint — замаскированный текущий адрес прокси, чтобы админ видел,
+	// что он задан, не читая пароль.
+	ProxyHint string
+	// HasProxy показывает флажок «убрать прокси».
+	HasProxy bool
+	// ClearProxy снимает прокси с эндпоинта.
+	ClearProxy bool
 }
 
 type adminEndpointsData struct {
@@ -765,7 +778,7 @@ func (h *Handlers) adminEditEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, fmt.Errorf("load endpoint %d: %w", id, err))
 		return
 	}
-	data, err := h.adminEndpointPageData(w, r, adminEndpointForm{ID: ep.ID, NodeID: ep.NodeID, Name: ep.Name, Protocol: ep.Protocol, Config: ep.Config}, true)
+	data, err := h.adminEndpointPageData(w, r, adminEndpointFormForDisplay(adminEndpointForm{ID: ep.ID, NodeID: ep.NodeID, Name: ep.Name, Protocol: ep.Protocol, Config: ep.Config}), true)
 	if err != nil {
 		h.adminError(w, r, err)
 		return
@@ -806,11 +819,13 @@ func (h *Handlers) adminCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.adminEndpointFormError(w, r, form, err.Error())
 		return
 	}
-	if err := validateEndpointForm(r, form); err != nil {
+	stored := form
+	stored.Config = applyEndpointProxy(form, "")
+	if err := validateEndpointForm(r, stored); err != nil {
 		h.adminEndpointFormError(w, r, form, err.Error())
 		return
 	}
-	ep, err := endpoint.Create(r.Context(), form.NodeID, form.Name, form.Protocol, form.Config)
+	ep, err := endpoint.Create(r.Context(), form.NodeID, form.Name, form.Protocol, stored.Config)
 	if err != nil {
 		h.adminError(w, r, fmt.Errorf("create endpoint: %w", err))
 		return
@@ -843,16 +858,20 @@ func (h *Handlers) adminUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.adminEndpointFormError(w, r, form, err.Error())
 		return
 	}
-	if err := validateEndpointForm(r, form); err != nil {
+	// Прокси из отдельного поля складывается в JSON только здесь: в форме
+	// (и в её повторной отрисовке) секрета нет.
+	stored := form
+	stored.Config = applyEndpointProxy(form, current.Config)
+	if err := validateEndpointForm(r, stored); err != nil {
 		h.adminEndpointFormError(w, r, form, err.Error())
 		return
 	}
-	if err := endpoint.Update(r.Context(), id, form.Name, form.Protocol, form.Config); err != nil {
+	if err := endpoint.Update(r.Context(), id, form.Name, form.Protocol, stored.Config); err != nil {
 		h.adminError(w, r, fmt.Errorf("update endpoint %d: %w", id, err))
 		return
 	}
 	updated, err := endpoint.GetByID(r.Context(), id)
-	if err != nil || updated.Name != form.Name || updated.Protocol != form.Protocol || updated.Config != form.Config {
+	if err != nil || updated.Name != form.Name || updated.Protocol != form.Protocol || updated.Config != stored.Config {
 		if err == nil {
 			err = fmt.Errorf("endpoint %d update was not stored", id)
 		}
@@ -925,6 +944,8 @@ func (h *Handlers) adminDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 func adminEndpointFormFromRequest(r *http.Request, edit bool) (adminEndpointForm, error) {
 	form := adminEndpointForm{
 		Name: strings.TrimSpace(r.FormValue("name")), Protocol: strings.TrimSpace(r.FormValue("protocol")), Config: r.FormValue("config"),
+		HTTPSProxy: strings.TrimSpace(r.FormValue("https_proxy")), NoProxy: strings.TrimSpace(r.FormValue("no_proxy")),
+		ClearProxy: r.FormValue("clear_proxy") == "on",
 	}
 	if edit {
 		form.ID, _ = adminPositiveID(chi.URLParam(r, "id"))
@@ -935,6 +956,120 @@ func adminEndpointFormFromRequest(r *http.Request, edit bool) (adminEndpointForm
 	}
 	form.NodeID = id
 	return form, nil
+}
+
+// adminEndpointFormForDisplay готовит конфигурацию к показу: egress-прокси
+// уезжает из JSON в отдельное поле (маскируется), а в форме остаётся адрес без
+// пароля, чтобы админ видел, что прокси задан.
+func adminEndpointFormForDisplay(form adminEndpointForm) adminEndpointForm {
+	rest, proxy, noProxy, ok := splitEndpointConfig(form.Config)
+	if !ok {
+		return form
+	}
+	form.Config = rest
+	form.HTTPSProxy = ""
+	if form.NoProxy == "" {
+		form.NoProxy = noProxy
+	}
+	form.HasProxy = proxy != ""
+	form.ProxyHint = maskProxyURL(proxy)
+	return form
+}
+
+// applyEndpointProxy складывает поля формы в JSON-конфигурацию, которую увидит
+// драйвер и база. Пустое поле прокси означает «оставить как было»: форма не
+// отдаёт сохранённый секрет обратно в браузер, поэтому «не менять» — это норма.
+func applyEndpointProxy(form adminEndpointForm, current string) string {
+	cfg, ok := decodeEndpointConfig(form.Config)
+	if !ok {
+		// Битый JSON отклонит валидация формы — здесь нечего складывать.
+		return form.Config
+	}
+	proxy, noProxy := endpointConfigString(cfg, "https_proxy"), endpointConfigString(cfg, "no_proxy")
+	if saved, ok := decodeEndpointConfig(current); ok {
+		if proxy == "" {
+			proxy = endpointConfigString(saved, "https_proxy")
+		}
+		if noProxy == "" {
+			noProxy = endpointConfigString(saved, "no_proxy")
+		}
+	}
+	if form.ClearProxy {
+		proxy, noProxy = "", ""
+	} else {
+		if form.HTTPSProxy != "" {
+			proxy = form.HTTPSProxy
+		}
+		if form.NoProxy != "" {
+			noProxy = form.NoProxy
+		}
+	}
+	delete(cfg, "https_proxy")
+	delete(cfg, "no_proxy")
+	if proxy != "" {
+		cfg["https_proxy"] = proxy
+	}
+	if noProxy != "" {
+		cfg["no_proxy"] = noProxy
+	}
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		return form.Config
+	}
+	return string(body)
+}
+
+// splitEndpointConfig отделяет прокси от остальной конфигурации, чтобы textarea
+// не показывала секрет. Второе значение — false, если конфигурация не JSON.
+func splitEndpointConfig(raw string) (string, string, string, bool) {
+	cfg, ok := decodeEndpointConfig(raw)
+	if !ok {
+		return raw, "", "", false
+	}
+	proxy, noProxy := endpointConfigString(cfg, "https_proxy"), endpointConfigString(cfg, "no_proxy")
+	delete(cfg, "https_proxy")
+	delete(cfg, "no_proxy")
+	body, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return raw, "", "", false
+	}
+	return string(body), proxy, noProxy, true
+}
+
+// decodeEndpointConfig разбирает конфигурацию, сохраняя числа как есть:
+// socks_port не должен превратиться в 1080.0 при обратной записи.
+func decodeEndpointConfig(raw string) (map[string]any, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	cfg := map[string]any{}
+	if err := dec.Decode(&cfg); err != nil || cfg == nil {
+		return nil, false
+	}
+	return cfg, true
+}
+
+func endpointConfigString(cfg map[string]any, key string) string {
+	value, _ := cfg[key].(string)
+	return value
+}
+
+// maskProxyURL прячет креды прокси: админ видит, что поле заполнено, но пароль
+// не уходит в HTML.
+func maskProxyURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "задан (значение скрыто)"
+	}
+	if u.User != nil {
+		return u.Scheme + "://***@" + u.Host
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func validateEndpointForm(r *http.Request, form adminEndpointForm) error {
@@ -963,7 +1098,30 @@ func validateEndpointForm(r *http.Request, form adminEndpointForm) error {
 	return nil
 }
 
+// adminEndpointFormForError сохраняет то, что админ ввёл, но убирает секрет из
+// textarea: повторная отрисовка формы не должна показывать прокси в JSON.
+func adminEndpointFormForError(form adminEndpointForm) adminEndpointForm {
+	display := adminEndpointFormForDisplay(form)
+	if form.HTTPSProxy != "" {
+		display.HTTPSProxy = form.HTTPSProxy
+		display.HasProxy = true
+		display.ProxyHint = ""
+	} else if _, proxy, _, ok := splitEndpointConfig(form.Config); ok && proxy != "" {
+		// Прокси вставили прямо в JSON: переносим его в поле, чтобы повторная
+		// отрисовка не потеряла введённое и не показала его в textarea.
+		display.HTTPSProxy = proxy
+		display.HasProxy = true
+		display.ProxyHint = ""
+	}
+	if form.NoProxy != "" {
+		display.NoProxy = form.NoProxy
+	}
+	display.ClearProxy = form.ClearProxy
+	return display
+}
+
 func (h *Handlers) adminEndpointFormError(w http.ResponseWriter, r *http.Request, form adminEndpointForm, message string) {
+	form = adminEndpointFormForError(form)
 	data, err := h.adminEndpointPageData(w, r, form, true)
 	if err != nil {
 		h.adminError(w, r, err)

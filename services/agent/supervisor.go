@@ -218,7 +218,9 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 	config.ConfigBody = body
 	config.StatsAddr = statsAddr
 
-	configHash := sha256.Sum256([]byte(config.ConfigBody))
+	// Окружение входит в хеш: смена прокси — это другой процесс движка, даже
+	// если тело конфигурации не изменилось.
+	configHash := sha256.Sum256([]byte(config.ConfigBody + "\x00" + engineEnvHash(config.Env)))
 	keysBody := keysBytes(config.KeysFile)
 	keysHash := sha256.Sum256(keysBody)
 
@@ -399,6 +401,10 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 	cmd.Stderr = io.MultiWriter(logFile, tail)
 	// Своя группа процессов: SIGKILL по группе добивает и потомков движка.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Окружение: унаследованное от узла плюс то, что панель положила в конфиг
+	// endpoint (egress-прокси с кредами). Секрет живёт только в окружении
+	// дочернего процесса — в env пода и в манифесте его нет.
+	cmd.Env = engineEnv(os.Environ(), endpoint.cfg.Env)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		s.startFailedLocked(endpoint, fmt.Errorf("запустить движок %s: %w", endpoint.cfg.Engine, err))
@@ -418,6 +424,58 @@ func (s *supervisor) startEndpointLocked(endpoint *managedEndpoint) {
 	generation := endpoint.generation
 	done := endpoint.done
 	go s.watchEndpoint(endpoint, cmd, generation, done, logFile, tail)
+}
+
+// engineEnv собирает окружение движка: унаследованное от узла плюс значения из
+// конфига endpoint. Ключи из extra перекрывают унаследованные, чтобы прокси,
+// заданный администратором, не спорил с окружением хоста. Пустой extra означает
+// «ничего не менять»: cmd.Env остаётся nil, и движок получает окружение узла.
+func engineEnv(base []string, extra map[string]string) []string {
+	if len(extra) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(extra))
+	for name := range extra {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	env := make([]string, 0, len(base)+len(names))
+	for _, item := range base {
+		name, _, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		if _, replaced := extra[name]; replaced {
+			continue
+		}
+		env = append(env, item)
+	}
+	for _, name := range names {
+		env = append(env, name+"="+extra[name])
+	}
+	return env
+}
+
+// engineEnvHash сводит окружение в строку для хеша конфигурации: смена прокси
+// обязана перезапустить движок так же, как смена тела конфигурации.
+func engineEnvHash(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, name := range names {
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(env[name])
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func engineCommand(engine, enginePath, configPath string) (*exec.Cmd, error) {

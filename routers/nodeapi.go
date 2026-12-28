@@ -156,6 +156,7 @@ func (h *Handlers) nodeEndpointConfig(ctx context.Context, ep *endpoint.Endpoint
 		Engine: spec.Engine, ConfigName: spec.ConfigName, ConfigBody: spec.ConfigBody,
 		KeysFile: spec.KeysFile, TLSNames: spec.TLSNames,
 		StatsAddr: spec.StatsAddr, StatsToken: spec.StatsToken,
+		Env:         spec.Env,
 		Credentials: creds.Wire,
 	}, nil
 }

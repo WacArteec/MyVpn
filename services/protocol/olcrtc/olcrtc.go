@@ -52,6 +52,15 @@ const (
 	defaultConfigName = "olcrtc.yaml"
 	// keyIDLen is how many hex characters of the key hash the engine reports.
 	keyIDLen = 16
+	// Proxy fields are free text but bounded: a proxy URL is short, and an
+	// unbounded one would end up in the node's environment.
+	maxProxyURLLen = 1024
+	maxNoProxyLen  = 1024
+	// defaultNoProxy keeps the node's own network out of the proxy. An egress
+	// proxy that also carries loopback, the cluster ranges and the panel's own
+	// host would cut the node off its control plane on the first hiccup, so it
+	// is applied whenever an admin sets a proxy without naming exceptions.
+	defaultNoProxy = "localhost,127.0.0.1,::1,.svc,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16"
 )
 
 // Config is the admin-editable part of an olcrtc endpoint, stored as JSON.
@@ -69,6 +78,16 @@ type Config struct {
 	// SocksHost and SocksPort are where the client exposes its proxy.
 	SocksHost string `json:"socks_host"`
 	SocksPort int    `json:"socks_port"`
+	// HTTPSProxy is the egress proxy the engine's own outbound sockets go
+	// through — the way out of a zone where the conference is unreachable. It
+	// is an http(s) URL and may carry credentials, so it lives in the endpoint
+	// config (the database) and reaches the engine only as a variable of its
+	// process. Empty means direct.
+	HTTPSProxy string `json:"https_proxy"`
+	// NoProxy lists the hosts that must stay direct: the node's own panel,
+	// database and cluster services. Without it a proxy outage would cut the
+	// node off its control plane.
+	NoProxy string `json:"no_proxy"`
 }
 
 // withDefaults fills the optional fields.
@@ -88,6 +107,29 @@ func (c *Config) withDefaults() {
 	if c.SocksPort == 0 {
 		c.SocksPort = defaultSocksPort
 	}
+	if c.HTTPSProxy != "" && c.NoProxy == "" {
+		c.NoProxy = defaultNoProxy
+	}
+}
+
+// ProxyEnv is the environment the engine's process needs so its own outbound
+// sockets leave through the egress proxy. The values are secrets (a proxy URL
+// may carry credentials), so they travel from the database to the child process
+// and nowhere else: the agent sets them for the engine only, never for the pod.
+func (c *Config) ProxyEnv() map[string]string {
+	if c.HTTPSProxy == "" {
+		return nil
+	}
+	// Both http and https go through the same http(s) proxy: the engine's
+	// dialers read either name, and the conference client upgrades to wss.
+	env := map[string]string{
+		"HTTPS_PROXY": c.HTTPSProxy,
+		"HTTP_PROXY":  c.HTTPSProxy,
+	}
+	if c.NoProxy != "" {
+		env["NO_PROXY"] = c.NoProxy
+	}
+	return env
 }
 
 // Driver implements protocol.Driver.
@@ -127,7 +169,66 @@ func (Driver) ValidateConfig(raw json.RawMessage) error {
 	if c.SocksPort < 1 || c.SocksPort > 65535 {
 		return fmt.Errorf("socks port must be between 1 and 65535")
 	}
+	if err := validateHTTPSProxy(c.HTTPSProxy); err != nil {
+		return err
+	}
+	if err := validateNoProxy(c.NoProxy); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateHTTPSProxy accepts an absolute http(s) URL and nothing else: the
+// engine hands the value straight to its dialer, so a typo would only surface as
+// a dead tunnel, and a non-http scheme (socks5, file) is not what the variable
+// means.
+func validateHTTPSProxy(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > maxProxyURLLen {
+		return fmt.Errorf("https_proxy must be at most %d bytes", maxProxyURLLen)
+	}
+	if strings.ContainsAny(raw, " 	") || hasControlOrSpace(raw) {
+		return fmt.Errorf("https_proxy must not contain spaces or control characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("https_proxy is not a valid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("https_proxy must start with http:// or https://")
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("https_proxy must name a proxy host")
+	}
+	return nil
+}
+
+// validateNoProxy keeps the exception list a plain comma-separated list of
+// hosts, domains and CIDRs: anything else is an environment nobody can predict.
+func validateNoProxy(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > maxNoProxyLen {
+		return fmt.Errorf("no_proxy must be at most %d bytes", maxNoProxyLen)
+	}
+	if hasControlOrSpace(raw) || strings.Contains(raw, " ") {
+		return fmt.Errorf("no_proxy must not contain spaces or control characters")
+	}
+	return nil
+}
+
+// hasControlOrSpace reports bytes that would make an environment value
+// ambiguous once it is written into the child's environment.
+func hasControlOrSpace(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // NewSecret implements protocol.Driver: a 32-byte key, hex encoded.
@@ -216,6 +317,7 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 		Engine:     Kind,
 		ConfigName: defaultConfigName,
 		ConfigBody: string(body),
+		Env:        c.ProxyEnv(),
 		KeysFile:   keys,
 		StatsAddr:  statsAddr,
 	}, nil
