@@ -47,6 +47,31 @@ for file in (path, path.with_name("tcp-only.json")):
 PY
 export CHECK_UDP=yes
 sh tests/e2e/cascade.sh
+probe() { docker compose run --no-deps --rm -T probe "$@"; }
+# Uncached name during isolated loss of the ISP resolver.
+docker compose stop -t 1 dns-isp
+probe fresh.ai.test=blocked fresh.web.test=nl
+docker compose start dns-isp
+probe fresh.ai.test=isp nested.fresh.ai.test=isp
+# A listening SOCKS server with a rotated password must not cause direct fallback.
+mv "$MYVPN_TMP/isp.json" "$MYVPN_TMP/valid.json"
+sed 's/test-secret/rotated-password/g' "$MYVPN_TMP/valid.json" > "$MYVPN_TMP/isp.json"
+docker compose up -d --force-recreate isp
+probe web.test=nl ai.test=blocked udp:ai.test=blocked web.test=nl
+docker compose exec -T target python - <<'PY'
+import socket
+for password, valid in [(b"test-secret", False), (b"rotated-password", True)]:
+    with socket.create_connection(("isp", 1080), timeout=3) as sock:
+        sock.sendall(bytes([5, 1, 2]))
+        assert sock.recv(2, socket.MSG_WAITALL) == bytes([5, 2])
+        sock.sendall(bytes([1, 3]) + b"lab" + bytes([len(password)]) + password)
+        reply = sock.recv(2, socket.MSG_WAITALL)
+        assert (reply == bytes([1, 0])) == valid, reply
+print("SOCKS password rotation verified")
+PY
+mv "$MYVPN_TMP/valid.json" "$MYVPN_TMP/isp.json"
+docker compose up -d --force-recreate isp
+probe ai.test=isp udp:ai.test=isp
 mv "$MYVPN_TMP/tcp-only.json" "$MYVPN_TMP/nl.json"
 docker compose up -d --force-recreate nl
 docker compose run --rm -T probe ai.test=isp udp:web.test=nl udp:ai.test=blocked

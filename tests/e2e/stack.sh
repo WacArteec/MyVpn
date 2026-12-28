@@ -40,3 +40,22 @@ docker compose exec -T db psql -U lab -v ON_ERROR_STOP=1 -c "UPDATE subscription
 # Wait for the agent to observe revocation via its normal 15s refresh.
 sleep 18
 probe web.test=blocked ai.test=blocked
+# An old URL must not deliver fresh credentials after revocation.
+docker compose run --rm --no-deps -T fetch python - <<'PY'
+import os
+import urllib.request
+from urllib.error import HTTPError
+for agent in ("Mihomo", "Xray"):
+    req = urllib.request.Request("http://panel:3000/s/" + os.environ["FEED_TOKEN"],
+                                 headers={"User-Agent": agent})
+    try:
+        urllib.request.urlopen(req, timeout=5).close()
+    except HTTPError as exc:
+        assert exc.code in (403, 404), exc.code
+        print(agent, "revoked", exc.code)
+    else:
+        raise SystemExit("disabled subscription still available")
+PY
+# Re-enable without reimporting the cached client configuration.
+docker compose exec -T db psql -U lab -v ON_ERROR_STOP=1 -c "UPDATE subscriptions SET enabled=true"
+probe web.test=nl ai.test=isp
