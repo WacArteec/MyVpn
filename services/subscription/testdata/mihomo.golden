@@ -66,7 +66,7 @@ proxies:
     network: tcp
     port: 8443
     reality-opts:
-      public-key: pbk
+      public-key: bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28
       short-id: 0123456789abcdef
     server: 85.192.48.255
     servername: git.cu3rd.ru
@@ -80,7 +80,7 @@ proxies:
     network: tcp
     port: 8443
     reality-opts:
-      public-key: pbk
+      public-key: bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28
       short-id: 0123456789abcdef
     server: 109.120.137.209
     servername: cu3rd.ru

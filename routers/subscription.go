@@ -82,6 +82,14 @@ func (h *Handlers) subscriptionFeed(w http.ResponseWriter, r *http.Request) {
 	if subservice.IsMihomo(userAgent) {
 		config, err := h.Subs.MihomoFeed(r.Context(), feed)
 		if err != nil {
+			// Нет ни одного зарубежного выхода: файл без прокси mihomo не
+			// загрузит, поэтому честнее 503, чем конфиг, который клиент
+			// выбросит с «use or proxies missing».
+			if errors.Is(err, subservice.ErrNoExit) {
+				slog.WarnContext(r.Context(), "mihomo config has no exit", "subscription", feed.Name, "error", err)
+				writePlain(w, http.StatusServiceUnavailable, "нет доступных зарубежных выходов\n")
+				return
+			}
 			slog.ErrorContext(r.Context(), "render mihomo config", "subscription", feed.Name, "error", err)
 			writePlain(w, http.StatusInternalServerError, "internal error\n")
 			return

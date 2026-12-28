@@ -1,0 +1,155 @@
+mixed-port: 7890
+allow-lan: true
+bind-address: '*'
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+keep-alive-interval: 30
+profile:
+  store-selected: true
+  store-fake-ip: true
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports:
+        - "80"
+        - 8080-8880
+    TLS:
+      ports:
+        - "443"
+        - "8443"
+tun:
+  enable: true
+  stack: gvisor
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - https://94.140.14.14/dns-query
+    - https://8.8.8.8/dns-query
+  proxy-server-nameserver:
+    - https://94.140.14.14/dns-query
+    - https://8.8.8.8/dns-query
+  direct-nameserver:
+    - https://77.88.8.8/dns-query
+    - system
+  nameserver:
+    - https://8.8.8.8/dns-query
+    - https://1.1.1.1/dns-query
+proxies:
+  - down: 500 Mbps
+    name: nxs · Hy2
+    password: tok:secret
+    port: 18443
+    server: 85.192.48.255
+    skip-cert-verify: true
+    sni: hy.cu3rd.ru
+    type: hysteria2
+    udp: true
+    up: 100 Mbps
+  - client-fingerprint: chrome
+    flow: xtls-rprx-vision
+    name: nxs · VLESS
+    network: tcp
+    port: 8443
+    reality-opts:
+      public-key: bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28
+      short-id: 0123456789abcdef
+    server: 85.192.48.255
+    servername: git.cu3rd.ru
+    tls: true
+    type: vless
+    udp: true
+    uuid: b2c1f0a4-1111-4a4a-8b8b-000000000001
+  - client-fingerprint: chrome
+    flow: xtls-rprx-vision
+    name: grm · VLESS
+    network: tcp
+    port: 8443
+    reality-opts:
+      public-key: bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28
+      short-id: 0123456789abcdef
+    server: 109.120.137.209
+    servername: cu3rd.ru
+    tls: true
+    type: vless
+    udp: true
+    uuid: b2c1f0a4-1111-4a4a-8b8b-000000000002
+  - client-fingerprint: chrome
+    name: altu · VLESS
+    network: tcp
+    port: 443
+    server: 95.165.87.112
+    servername: ru.vpn.cu3rd.ru
+    tls: true
+    type: vless
+    udp: true
+    uuid: b2c1f0a4-1111-4a4a-8b8b-000000000003
+proxy-groups:
+  - name: Недоступные сайты
+    type: select
+    proxies:
+      - Любой доступный сервер
+  - name: YouTube
+    type: select
+    proxies:
+      - Недоступные сайты
+  - name: Telegram
+    type: select
+    proxies:
+      - Недоступные сайты
+      - grm · VLESS
+      - altu · VLESS
+  - name: RU сайты
+    type: select
+    proxies:
+      - grm · VLESS
+      - altu · VLESS
+  - name: Остальные сайты
+    type: select
+    proxies:
+      - grm · VLESS
+      - altu · VLESS
+      - nxs · Hy2
+      - nxs · VLESS
+  - name: Любой доступный сервер
+    type: fallback
+    proxies:
+      - nxs · Hy2
+      - nxs · VLESS
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    hidden: true
+rule-providers:
+  geosite-ru:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://vpn.test/rules/geosite-ru
+    path: ./rule-sets/geosite-ru.mrs
+    interval: 14400
+  youtube:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://vpn.test/rules/youtube
+    path: ./rule-sets/youtube.mrs
+    interval: 43200
+rules:
+  - RULE-SET,youtube,YouTube
+  - DOMAIN-SUFFIX,vk.com,RU сайты
+  - RULE-SET,geosite-ru,RU сайты
+  - MATCH,Остальные сайты

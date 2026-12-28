@@ -27,6 +27,11 @@ const vlessEndpointConfig = `{"port":8443,"sni":"git.test","dest":"git.test:443"
 	`"public_key":"bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4q4Bct2B28","short_ids":["0123456789abcdef"],` +
 	`"flow":"xtls-rprx-vision","public_host":"203.0.113.7"}`
 
+// vlessEndpointNoneConfig — RU-выход за TLS-терминатором: без ключей Reality,
+// без short id и flow, публичный порт 443.
+const vlessEndpointNoneConfig = `{"security":"none","port":8080,"sni":"ru.test",` +
+	`"public_host":"203.0.113.8","public_port":443}`
+
 // adminForm posts a form as the superadmin of the fixture.
 func adminForm(t *testing.T, f *authFixture, target string, values url.Values) *httptest.ResponseRecorder {
 	t.Helper()
@@ -293,6 +298,23 @@ func TestSubscriptionYAMLDisabledProfile(t *testing.T) {
 	assert.NotContains(t, body, "rule-providers:", "выключенный профиль без наборов правил")
 	assert.Contains(t, body, "proxy-groups:")
 	assert.Contains(t, body, "MATCH,")
+}
+
+// TestSubscriptionYAMLWithoutForeignExit: единственный выход — российский.
+// mihomo не грузит конфиг без прокси, поэтому публичный маршрут отвечает 503,
+// а не отдаёт битый файл.
+func TestSubscriptionYAMLWithoutForeignExit(t *testing.T) {
+	f, sub, _, hyEndpoint := subscriptionFixture(t)
+	require.NoError(t, endpoint.SetEnabled(f.ctx, hyEndpoint.ID, false))
+	ruEndpoint, err := endpoint.Create(f.ctx, hyEndpoint.NodeID, "ru", "vless", vlessEndpointNoneConfig)
+	require.NoError(t, err)
+	require.NoError(t, endpoint.SetEnabled(f.ctx, ruEndpoint.ID, true))
+	require.NoError(t, endpoint.SetRole(f.ctx, ruEndpoint.ID, endpoint.RoleRU))
+
+	rec := publicGet(t, f, "/s/"+sub.Token, "198.51.100.50:5000", "mihomo/1.19.0")
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "тело = %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "нет доступных зарубежных выходов")
+	assert.NotContains(t, rec.Body.String(), "proxy-groups:")
 }
 
 // seedRuleSet creates a rule set of the default profile. A non-nil body makes

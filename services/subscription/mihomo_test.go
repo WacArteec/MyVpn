@@ -3,6 +3,7 @@ package subscription
 import (
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,9 +65,11 @@ func TestIsMihomo(t *testing.T) {
 	}
 }
 
-// mihomoFixture is one subscription with two foreign exits, one RU exit and an
-// olcrtc endpoint that no YAML client can carry.
-func mihomoFixture(ru bool) *Feed {
+// mihomoFixture is one subscription with two foreign exits, the requested
+// number of RU exits and an olcrtc endpoint that no YAML client can carry.
+// Two RU exits repeat the shape of a second node behind the same TLS
+// terminator: tls on, a real servername and no flow.
+func mihomoFixture(ruCount int) *Feed {
 	servers := []Server{
 		{Name: "nxs · Hy2", Protocol: "hysteria", Role: "foreign", Proxy: map[string]any{
 			"type": "hysteria2", "server": "85.192.48.255", "port": 18443,
@@ -78,17 +81,25 @@ func mihomoFixture(ru bool) *Feed {
 			"uuid": "b2c1f0a4-1111-4a4a-8b8b-000000000001", "network": "tcp",
 			"tls": true, "udp": true, "servername": "git.cu3rd.ru",
 			"client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
-			"reality-opts": map[string]any{"public-key": "pbk", "short-id": "0123456789abcdef"},
+			"reality-opts": map[string]any{"public-key": "bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28", "short-id": "0123456789abcdef"},
 		}},
 		{Name: "grm · olcRTC", Protocol: "olcrtc", Role: "foreign", Proxy: nil},
 	}
-	if ru {
+	if ruCount > 0 {
 		servers = append(servers, Server{Name: "grm · VLESS", Protocol: "vless", Role: "ru", Proxy: map[string]any{
 			"type": "vless", "server": "109.120.137.209", "port": 8443,
 			"uuid": "b2c1f0a4-1111-4a4a-8b8b-000000000002", "network": "tcp",
 			"tls": true, "udp": true, "servername": "cu3rd.ru",
 			"client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
-			"reality-opts": map[string]any{"public-key": "pbk", "short-id": "0123456789abcdef"},
+			"reality-opts": map[string]any{"public-key": "bV4NcupQXH62pMrr1SJoR-srmJe6UYNz4bq4Bct2B28", "short-id": "0123456789abcdef"},
+		}})
+	}
+	if ruCount > 1 {
+		servers = append(servers, Server{Name: "altu · VLESS", Protocol: "vless", Role: "ru", Proxy: map[string]any{
+			"type": "vless", "server": "95.165.87.112", "port": 443,
+			"uuid": "b2c1f0a4-1111-4a4a-8b8b-000000000003", "network": "tcp",
+			"tls": true, "udp": true, "servername": "ru.vpn.cu3rd.ru",
+			"client-fingerprint": "chrome",
 		}})
 	}
 	return &Feed{Name: "CU VPN", UpdateUnix: 1700, Refresh: "10m", Used: 2048, Servers: servers}
@@ -164,10 +175,31 @@ func groupByName(t *testing.T, config renderedConfig, name string) []string {
 	return nil
 }
 
+// TestMihomoYAMLGolden фиксирует три состояния подписки: RU-выходов ещё нет,
+// один и два. Золотые файлы читает не только YAML-парсер: их же прогоняет
+// настоящий mihomo в TestMihomoYAMLValidatedByRealMihomo.
+func TestMihomoYAMLGolden(t *testing.T) {
+	tests := []struct {
+		name   string
+		ru     int
+		golden string
+	}{
+		{"нет ru", 0, "mihomo-no-ru.golden"},
+		{"один ru", 1, "mihomo.golden"},
+		{"два ru", 2, "mihomo-two-ru.golden"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body, err := mihomoFixture(test.ru).MihomoYAML(mihomoInput())
+			require.NoError(t, err)
+			compareGolden(t, test.golden, body)
+		})
+	}
+}
+
 func TestMihomoYAMLWithRUExit(t *testing.T) {
-	body, err := mihomoFixture(true).MihomoYAML(mihomoInput())
+	body, err := mihomoFixture(1).MihomoYAML(mihomoInput())
 	require.NoError(t, err)
-	compareGolden(t, "mihomo.golden", body)
 
 	config := parseMihomo(t, body)
 	names := make([]string, 0, len(config.Proxies))
@@ -199,17 +231,83 @@ func TestMihomoYAMLWithRUExit(t *testing.T) {
 	}
 }
 
+// TestMihomoYAMLWithoutRUExit проверяет деградацию: пока RU-выхода нет, группа
+// «RU сайты» не остаётся пустой (mihomo такой файл не грузит), а повторяет
+// fallback зарубежных выходов. DIRECT не подставляется ни при каких условиях.
 func TestMihomoYAMLWithoutRUExit(t *testing.T) {
-	body, err := mihomoFixture(false).MihomoYAML(mihomoInput())
+	body, err := mihomoFixture(0).MihomoYAML(mihomoInput())
 	require.NoError(t, err)
 	config := parseMihomo(t, body)
 
-	assert.Empty(t, groupByName(t, config, "RU сайты"), "без RU-выходов группа пустая")
+	assert.Equal(t, []string{"Любой доступный сервер"}, groupByName(t, config, "RU сайты"),
+		"без RU-выходов группа уходит в зарубежный fallback")
 	assert.Equal(t, []string{"Недоступные сайты"}, groupByName(t, config, "Telegram"))
 	// Не-заблокированное уходит в зарубежные выходы только потому, что
 	// российских нет: MATCH не остаётся без цели.
 	assert.Equal(t, []string{"nxs · Hy2", "nxs · VLESS"}, groupByName(t, config, "Остальные сайты"))
 	assert.Equal(t, "MATCH,Остальные сайты", config.Rules[len(config.Rules)-1])
+	for _, group := range config.ProxyGroups {
+		assert.NotEmpty(t, group.Proxies, "группа %q не должна быть пустой", group.Name)
+		assert.NotContains(t, group.Proxies, "DIRECT", "пустая группа не деградирует в DIRECT")
+	}
+}
+
+// TestMihomoYAMLTwoRUExits: два российских выхода попадают в «RU сайты» и в
+// начало «Остальные сайты».
+func TestMihomoYAMLTwoRUExits(t *testing.T) {
+	body, err := mihomoFixture(2).MihomoYAML(mihomoInput())
+	require.NoError(t, err)
+	config := parseMihomo(t, body)
+
+	assert.Equal(t, []string{"grm · VLESS", "altu · VLESS"}, groupByName(t, config, "RU сайты"))
+	assert.Equal(t, []string{"grm · VLESS", "altu · VLESS", "nxs · Hy2", "nxs · VLESS"},
+		groupByName(t, config, "Остальные сайты"))
+}
+
+// TestMihomoYAMLNoForeignExit: без единого зарубежного выхода подставлять
+// нечего, и рендер обязан отказать, а не отдать файл с пустой fallback-группой.
+func TestMihomoYAMLNoForeignExit(t *testing.T) {
+	feed := mihomoFixture(2)
+	onlyRU := make([]Server, 0, 2)
+	for _, server := range feed.Servers {
+		if server.Role == "ru" {
+			onlyRU = append(onlyRU, server)
+		}
+	}
+	feed.Servers = onlyRU
+
+	_, err := feed.MihomoYAML(mihomoInput())
+	assert.ErrorIs(t, err, ErrNoExit)
+}
+
+// TestMihomoYAMLValidatedByRealMihomo прогоняет три состояния подписки через
+// настоящий mihomo. Без бинаря тест пропускается: YAML-парсер принимает файл,
+// который движок отвергает с «use or proxies missing», поэтому проверять
+// рендер нужно тем же кодом, что грузит конфиг у клиента.
+func TestMihomoYAMLValidatedByRealMihomo(t *testing.T) {
+	bin := os.Getenv("MIHOMO_BIN")
+	tests := []struct {
+		name string
+		ru   int
+	}{
+		{"нет ru", 0},
+		{"один ru", 1},
+		{"два ru", 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if bin == "" {
+				t.Skip("MIHOMO_BIN не задан: укажите путь к бинарю mihomo, чтобы проверить конфиг движком")
+			}
+			body, err := mihomoFixture(test.ru).MihomoYAML(mihomoInput())
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+			out, err := exec.Command(bin, "-t", "-f", path).CombinedOutput()
+			require.NoError(t, err, "mihomo отверг конфиг:\n%s", out)
+			assert.NotContains(t, string(out), "level=error", "движок не должен логировать ошибки:\n%s", out)
+		})
+	}
 }
 
 // TestMihomoYAMLPutsMatchLast проверяет защиту рендера: строка MATCH, которую
@@ -220,7 +318,7 @@ func TestMihomoYAMLPutsMatchLast(t *testing.T) {
 		{Ordinal: 10, Type: "MATCH", TargetGroup: "Остальные сайты"},
 		{Ordinal: 20, Type: "DOMAIN-SUFFIX", Payload: "vk.com", TargetGroup: "RU сайты"},
 	}
-	body, err := mihomoFixture(true).MihomoYAML(input)
+	body, err := mihomoFixture(1).MihomoYAML(input)
 	require.NoError(t, err)
 	config := parseMihomo(t, body)
 	assert.Equal(t, []string{"DOMAIN-SUFFIX,vk.com,RU сайты", "MATCH,Остальные сайты"}, config.Rules)
@@ -237,7 +335,7 @@ func TestMihomoYAMLDisabledProfile(t *testing.T) {
 		Rules:        []*routemodel.Rule{{Type: "MATCH", TargetGroup: "PROXY"}},
 		RulesBaseURL: "https://vpn.test/rules/",
 	}
-	body, err := mihomoFixture(true).MihomoYAML(input)
+	body, err := mihomoFixture(1).MihomoYAML(input)
 	require.NoError(t, err)
 	config := parseMihomo(t, body)
 	assert.Equal(t, []string{"nxs · Hy2", "nxs · VLESS"}, groupByName(t, config, "PROXY"))

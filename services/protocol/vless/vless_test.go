@@ -457,6 +457,30 @@ func TestClientForNoneEndpointIsNotImportable(t *testing.T) {
 	}
 }
 
+// RU-выход в mihomo: обычный TLS к публичному порту, SNI из конфига, без
+// Reality-полей и без flow (TLS терминирует Traefik перед xray).
+func TestProxyNoneEndpointUsesPublicTLS(t *testing.T) {
+	proxy, err := Driver{}.Proxy(endpoint(t, testEndpointNone), protocol.Credential{Secret: testUUID, Label: "altu"})
+	if err != nil {
+		t.Fatalf("Proxy: %v", err)
+	}
+	want := map[string]any{
+		"type": "vless", "server": "95.165.87.112", "port": 443, "uuid": testUUID,
+		"network": "tcp", "tls": true, "udp": true, "servername": "ru.vpn.cu3rd.ru",
+		"client-fingerprint": DefaultFingerprint,
+	}
+	for key, value := range want {
+		if proxy[key] != value {
+			t.Errorf("proxy[%q] = %v, want %v", key, proxy[key], value)
+		}
+	}
+	for _, key := range []string{"flow", "reality-opts"} {
+		if _, ok := proxy[key]; ok {
+			t.Errorf("proxy[%q] must not be set for security none", key)
+		}
+	}
+}
+
 func TestServerNoneModeHasNoTLS(t *testing.T) {
 	creds := []protocol.Credential{
 		{Token: "tok_1", Secret: testUUID, Label: "a"},

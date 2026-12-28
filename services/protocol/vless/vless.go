@@ -127,6 +127,12 @@ func (c *Config) withDefaults() {
 		// терминирует прокси и xray видит уже расшифрованный поток. Клиент с
 		// flow=xtls-rprx-vision на таком inbound получит обрыв.
 		c.Flow = ""
+		// uTLS-профиль нужен и обычному TLS: без него клиент показывает
+		// дефолтный отпечаток Go, который прокси перед движком не отличает от
+		// бота. Поле необязательное в форме, поэтому дефолт ставится здесь.
+		if c.Fingerprint == "" {
+			c.Fingerprint = DefaultFingerprint
+		}
 		return
 	}
 	if c.SNI == "" {
@@ -308,9 +314,6 @@ func (d Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.
 	if err != nil {
 		return nil, err
 	}
-	if len(c.ShortIDs) == 0 {
-		return nil, fmt.Errorf("endpoint has no short id: clients cannot complete the handshake")
-	}
 	uuid := d.KeyID(cred.Secret)
 	if _, err := parseUUID(uuid); err != nil {
 		return nil, fmt.Errorf("credential of %q is not a UUID: %w", cred.Label, err)
@@ -318,6 +321,26 @@ func (d Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.
 	host := c.PublicHost
 	if host == "" {
 		host = c.SNI
+	}
+	if c.Security == SecurityNone {
+		// TLS терминирует прокси перед движком: клиент подключается к
+		// публичному порту по обычному TLS, сертификат проверяется по SNI, а
+		// Reality-полей и flow у такого выхода нет. Порт — публичный, а не
+		// тот, что слушает xray внутри пода.
+		return protocol.Proxy{
+			"type":               "vless",
+			"server":             host,
+			"port":               c.PublicPort,
+			"uuid":               uuid,
+			"network":            "tcp",
+			"tls":                true,
+			"udp":                true,
+			"servername":         c.SNI,
+			"client-fingerprint": c.Fingerprint,
+		}, nil
+	}
+	if len(c.ShortIDs) == 0 {
+		return nil, fmt.Errorf("endpoint has no short id: clients cannot complete the handshake")
 	}
 	proxy := protocol.Proxy{
 		"type":               "vless",

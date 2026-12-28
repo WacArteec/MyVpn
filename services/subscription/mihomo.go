@@ -3,6 +3,7 @@ package subscription
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -11,6 +12,11 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
+
+// ErrNoExit reports a subscription that cannot carry traffic: a config needs
+// at least one foreign exit, and mihomo refuses a group whose proxies list is
+// empty ("use or proxies missing").
+var ErrNoExit = errors.New("нет доступных зарубежных выходов")
 
 // mihomoAgents are the client families that import a YAML config instead of a
 // URI list. The match is a substring of the User-Agent, lower-cased: the
@@ -101,6 +107,12 @@ func (f *Feed) MihomoYAML(in MihomoInput) (string, error) {
 		}
 	}
 
+	if len(foreign) == 0 {
+		// Без зарубежного выхода fallback-группа пуста, и любой рендер
+		// окажется битым конфигом. DIRECT подставлять нельзя: клиент отдал бы
+		// домашний адрес вместо туннеля.
+		return "", ErrNoExit
+	}
 	groups, err := mihomoGroups(in.Groups, foreign, ru)
 	if err != nil {
 		return "", err
@@ -160,52 +172,95 @@ func (f *Feed) MihomoYAML(in MihomoInput) (string, error) {
 }
 
 // mihomoGroups expands the placeholders of every group into the live proxies
-// of the subscription. A group whose members expand to nothing is emitted
-// empty: that is the RU case before the first RU node exists, and the file
-// stays parseable.
+// of the subscription. A group that expands to nothing cannot be emitted
+// empty: mihomo rejects such a file with "use or proxies missing". The group
+// is delegated to the fallback group of foreign exits instead — the same one
+// "Недоступные сайты" uses — so its traffic still leaves through the tunnel.
+// DIRECT is never substituted: it would expose the subscriber's home address.
 func mihomoGroups(source []*routemodel.Group, foreign, ru []string) ([]mihomoGroup, error) {
-	groups := make([]mihomoGroup, 0, len(source))
-	for _, group := range source {
+	expanded := make([][]string, len(source))
+	fallback := ""
+	fallbackForeign := ""
+	for i, group := range source {
 		members, err := group.MemberList()
 		if err != nil {
 			return nil, err
 		}
-		expanded := make([]string, 0, len(members))
-		seen := make(map[string]struct{}, len(members))
-		add := func(name string) {
-			if name == "" {
-				return
+		expanded[i] = expandMembers(members, foreign, ru)
+		if group.Kind == routemodel.KindFallback && len(expanded[i]) > 0 {
+			if fallback == "" {
+				fallback = group.Name
 			}
-			if _, dup := seen[name]; dup {
-				return
+			// Предпочтение той группе, что собрана из зарубежных выходов:
+			// именно её показывает «Недоступные сайты».
+			if fallbackForeign == "" && containsMember(members, routemodel.PlaceholderForeign) {
+				fallbackForeign = group.Name
 			}
-			seen[name] = struct{}{}
-			expanded = append(expanded, name)
 		}
-		for _, member := range members {
-			switch member {
-			case routemodel.PlaceholderForeign:
-				for _, name := range foreign {
-					add(name)
-				}
-			case routemodel.PlaceholderRU:
-				for _, name := range ru {
-					add(name)
-				}
-			default:
-				add(member)
+	}
+	if fallbackForeign != "" {
+		fallback = fallbackForeign
+	}
+	groups := make([]mihomoGroup, 0, len(source))
+	for i, group := range source {
+		proxies := expanded[i]
+		if len(proxies) == 0 {
+			if fallback == "" {
+				return nil, fmt.Errorf("группа %q пуста, а fallback-группы нет: %w", group.Name, ErrNoExit)
 			}
+			proxies = []string{fallback}
 		}
 		groupKind := group.Kind
 		if !routemodel.ValidKind(groupKind) {
 			groupKind = routemodel.KindSelect
 		}
 		groups = append(groups, mihomoGroup{
-			Name: group.Name, Type: groupKind, Proxies: expanded,
+			Name: group.Name, Type: groupKind, Proxies: proxies,
 			URL: group.TestURL, Interval: group.IntervalS, Hidden: group.Hidden,
 		})
 	}
 	return groups, nil
+}
+
+// expandMembers turns the membership of one group into proxy names, dropping
+// duplicates while keeping the declared order.
+func expandMembers(members, foreign, ru []string) []string {
+	expanded := make([]string, 0, len(members))
+	seen := make(map[string]struct{}, len(members))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+		expanded = append(expanded, name)
+	}
+	for _, member := range members {
+		switch member {
+		case routemodel.PlaceholderForeign:
+			for _, name := range foreign {
+				add(name)
+			}
+		case routemodel.PlaceholderRU:
+			for _, name := range ru {
+				add(name)
+			}
+		default:
+			add(member)
+		}
+	}
+	return expanded
+}
+
+func containsMember(members []string, want string) bool {
+	for _, member := range members {
+		if member == want {
+			return true
+		}
+	}
+	return false
 }
 
 // mihomoProviders lists the rule sets the client may fetch from us: only the
