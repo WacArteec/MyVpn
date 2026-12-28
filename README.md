@@ -109,13 +109,33 @@ hysteria слушает UDP, поэтому приложение `node` живё
 адресе узла, Service/NodePort не нужны, и `node` остаётся без `port`. Порт
 выбирай выше 1024 — контейнер работает под UID 10001.
 
-Сертификат: ACME требует 80/443 и публичного имени, которых у узла нет, поэтому
-endpoint описывается как самоподписанный: `"insecure": true` и `domain` только
-для SNI. Драйвер в этом режиме не пишет `acme:`, а ссылается на пару
-`cert.pem`/`key.pem` в каталоге endpoint'а. Пару выпускает агент узла по списку
-имён из панели (`domain` и, если задан, `sni`): 10 лет, права 0600, перевыпуск
-при истечении, порче и смене имён — но не на каждом старте движка, чтобы не
-рвать живые соединения.
+Сертификат. Основной путь — настоящая пара, смонтированная в под узла
+(cert-manager выпускает её из GitOps, см. `docs/operations.md` в репозитории
+self-service). Endpoint называет пути в `tls_cert_file`/`tls_key_file`:
+
+```bash
+vpn admin endpoint --node grm --name "CU hysteria" --protocol hysteria --enable \
+  --config '{"listen":":18443","domain":"hy.cu3rd.ru","public_host":"109.120.137.209",
+             "obfs_password":"<секрет>","up_mbps":100,"down_mbps":500,
+             "tls_cert_file":"/etc/hy-tls/tls.crt","tls_key_file":"/etc/hy-tls/tls.key"}'
+```
+
+Драйвер пишет её в `tls:` движка, а в клиентскую ссылку — только `sni=…`:
+клиент проверяет сертификат обычной валидацией, `insecure` в URI нет. Пару
+проверяет узел перед стартом (нет файла, ключ не подходит, срок истёк — это
+ошибка endpoint'а в панели, а не падение движка), а её mtime входит в хеш
+конфигурации: когда cert-manager переписал секрет, движок перезапускается сам,
+без ожидания падения на истёкшем сертификате.
+
+ACME требует 80/443 и публичного имени, которых у узла нет, поэтому без пары
+остаётся самоподписанный fallback: `"insecure": true` и `domain` только для SNI.
+Драйвер в этом режиме не пишет `acme:`, а ссылается на пару `cert.pem`/`key.pem`
+в каталоге endpoint'а, которую выпускает агент узла по списку имён из панели
+(`domain` и, если задан, `sni`): 10 лет, права 0600, перевыпуск при истечении,
+порче и смене имён — но не на каждом старте движка, чтобы не рвать живые
+соединения. Клиентская ссылка тогда несёт `insecure=1&allowInsecure=1`: happ
+собирает outbound на xray-core и понимает `allowInsecure`, sing-box и
+официальный клиент — `insecure`.
 
 Имя в сертификате обязательно, даже при `insecure: true`: hysteria выбирает
 сертификат по SNI клиента и на промахе отвечает alert `internal_error`, поэтому
@@ -125,13 +145,7 @@ endpoint описывается как самоподписанный: `"insecur
 `public_host`: движок биндится на все интерфейсы, а клиент получает IP узла.
 `obfs_password` (salamander) — в конфигурации endpoint'а в БД, не в env.
 
-```bash
-vpn admin endpoint --node grm --name "CU hysteria" --protocol hysteria --enable \
-  --config '{"listen":":18443","domain":"hy.cu3rd.ru","public_host":"109.120.137.209",
-             "obfs_password":"<секрет>","up_mbps":100,"down_mbps":500,"insecure":true}'
-```
-
-Подписка отдаётся как `hysteria2://<token>:<secret>@<host>:<port>/?sni=…&insecure=1&obfs=salamander&obfs-password=…#<метка>`
+Подписка отдаётся как `hysteria2://<token>:<secret>@<host>:<port>/?sni=…&obfs=salamander&obfs-password=…#<метка>`
 (`/s/{token}/link`), клиентский YAML — `/s/{token}`.
 
 ## Эксплуатация

@@ -218,9 +218,15 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 	config.ConfigBody = body
 	config.StatsAddr = statsAddr
 
+	// Пара сертификата читается движком один раз на старте, поэтому её
+	// состояние входит в хеш: ротация файла (cert-manager переписал секрет)
+	// перезапускает движок тем же путём, что и смена конфигурации.
+	certPath, keyPath := engineCertFiles([]byte(config.ConfigBody))
+	certStamp := certModStamp(certPath)
+
 	// Окружение входит в хеш: смена прокси — это другой процесс движка, даже
 	// если тело конфигурации не изменилось.
-	configHash := sha256.Sum256([]byte(config.ConfigBody + "\x00" + engineEnvHash(config.Env)))
+	configHash := sha256.Sum256([]byte(config.ConfigBody + "\x00" + engineEnvHash(config.Env) + "\x00" + certStamp))
 	keysBody := keysBytes(config.KeysFile)
 	keysHash := sha256.Sum256(keysBody)
 
@@ -253,6 +259,13 @@ func (s *supervisor) applyEndpoint(config nodeapi.EndpointConfig) {
 
 	if mainChanged {
 		s.stopEndpoint(context.Background(), endpoint)
+		// Сертификат, смонтированный в под, проверяется до старта: битый путь
+		// должен стать ошибкой endpoint'а в панели, а не потоком падений
+		// движка. Самоподписанную пару узел выпускает сам (ниже).
+		if err := checkEngineCert(certPath, keyPath); err != nil {
+			s.setError(endpoint, err)
+			return
+		}
 		if err := writePrivateFile(filepath.Join(endpoint.dir, config.ConfigName), []byte(config.ConfigBody)); err != nil {
 			s.setError(endpoint, fmt.Errorf("записать конфигурацию: %w", err))
 			return

@@ -9,11 +9,15 @@ package hysteria
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -58,8 +62,17 @@ type Config struct {
 	// client's host comes from here. Empty means: take the host from Listen,
 	// then fall back to Domain.
 	PublicHost string `json:"public_host"`
-	// Insecure skips certificate verification on the client. Only for a
-	// self-signed deployment; the panel warns about it in the interface.
+	// TLSCertFile and TLSKeyFile are absolute paths to a real certificate pair
+	// inside the node pod (Let's Encrypt issued by cert-manager and mounted from
+	// a Secret). Both set: the engine serves that pair and clients verify it
+	// with ordinary validation, so the URI carries sni only. Both empty: the
+	// endpoint falls back to the self-signed pair the node agent mints.
+	TLSCertFile string `json:"tls_cert_file"`
+	TLSKeyFile  string `json:"tls_key_file"`
+	// Insecure skips certificate verification on the client. It only applies to
+	// the self-signed fallback: a configured pair always wins, because handing
+	// out insecure=1 for a valid certificate would leave every client exposed to
+	// interception for no reason.
 	Insecure bool `json:"insecure"`
 	// SNI overrides the client's TLS server name; empty means Domain.
 	SNI string `json:"sni"`
@@ -76,6 +89,16 @@ func (c *Config) withDefaults() {
 		c.DownMbps = defaultDownMbps
 	}
 }
+
+// hasCertFiles reports whether the endpoint serves a certificate pair mounted
+// into the node. Both paths are validated together, so one is enough to ask.
+func (c *Config) hasCertFiles() bool { return c.TLSCertFile != "" }
+
+// selfSigned reports whether clients must skip verification: only when the
+// endpoint has no real pair and the admin asked for the fallback. A pair always
+// wins over the flag, so a forgotten insecure:true cannot outlive a real
+// certificate.
+func (c *Config) selfSigned() bool { return !c.hasCertFiles() && c.Insecure }
 
 // Driver implements protocol.Driver.
 type Driver struct{}
@@ -97,8 +120,19 @@ func (Driver) ValidateConfig(raw json.RawMessage) error {
 	if strings.ContainsAny(c.Domain, " /") {
 		return fmt.Errorf("domain %q is not a host name", c.Domain)
 	}
-	if c.ACMEEmail == "" && !c.Insecure {
-		return fmt.Errorf("acme email is required unless the endpoint is self-signed")
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return fmt.Errorf("tls_cert_file and tls_key_file must be set together")
+	}
+	if c.hasCertFiles() {
+		if !filepath.IsAbs(c.TLSCertFile) || !filepath.IsAbs(c.TLSKeyFile) {
+			return fmt.Errorf("tls_cert_file and tls_key_file must be absolute paths inside the node pod")
+		}
+		if err := checkCertPair(c.TLSCertFile, c.TLSKeyFile); err != nil {
+			return err
+		}
+	}
+	if c.ACMEEmail == "" && !c.hasCertFiles() && !c.Insecure {
+		return fmt.Errorf("acme email is required unless the endpoint has a certificate pair or is self-signed")
 	}
 	if _, port, err := net.SplitHostPort(c.Listen); err != nil {
 		return fmt.Errorf("listen must be host:port, got %q", c.Listen)
@@ -152,6 +186,7 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 	if sni == "" {
 		sni = c.Domain
 	}
+	selfSigned := c.selfSigned()
 	q := url.Values{}
 	if sni != "" {
 		q.Set("sni", sni)
@@ -160,8 +195,13 @@ func (Driver) Client(ep protocol.Endpoint, cred protocol.Credential) (protocol.C
 		q.Set("obfs", "salamander")
 		q.Set("obfs-password", c.ObfsPassword)
 	}
-	if c.Insecure {
+	if selfSigned {
+		// Самоподписанная пара без доверия: happ собирает outbound на xray-core
+		// и понимает allowInsecure, sing-box и официальный клиент — insecure.
+		// Без обоих параметров половина клиентов отвергает сертификат и
+		// молча не поднимает туннель.
 		q.Set("insecure", "1")
+		q.Set("allowInsecure", "1")
 	}
 	label := cred.Label
 	if label == "" {
@@ -212,12 +252,18 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 			Listen: statsAddr, Secret: statsToken,
 		},
 	}
-	// Сертификат: ACME требует 80/443 и публичного имени, которых у узла с
-	// самоподписанным путём нет. Тогда движок читает пару файлов, которую
-	// агент узла кладёт рядом с конфигурацией (см. nodeapi.HysteriaCertFile).
-	if c.Insecure {
+	// Сертификат: пара файлов на узле (Let's Encrypt из cert-manager, путь из
+	// конфигурации) — основной путь, клиенты проверяют её обычной валидацией.
+	// ACME требует 80/443 и публичного имени, которых у узла нет, а без пары
+	// остаётся самоподписанный fallback: движок читает файлы, которые агент
+	// узла кладёт рядом с конфигурацией (см. nodeapi.HysteriaCertFile).
+	selfSigned := c.selfSigned()
+	switch {
+	case c.hasCertFiles():
+		server.TLS = &tlsFilesConfig{Cert: c.TLSCertFile, Key: c.TLSKeyFile}
+	case selfSigned:
 		server.TLS = &tlsFilesConfig{Cert: nodeapi.HysteriaCertFile, Key: nodeapi.HysteriaKeyFile}
-	} else {
+	default:
 		server.ACME = &acmeConfig{Domains: []string{c.Domain}, Email: c.ACMEEmail}
 	}
 	if c.ObfsPassword != "" {
@@ -236,7 +282,7 @@ func (Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts pro
 		ConfigBody: string(body),
 		StatsAddr:  statsAddr,
 		StatsToken: statsToken,
-		TLSNames:   certNames(c, server.TLS != nil),
+		TLSNames:   certNames(c, selfSigned),
 	}, nil
 }
 
@@ -276,6 +322,26 @@ func certNames(c *Config, selfSigned bool) []string {
 	return names
 }
 
+// checkCertPair проверяет пару, которую движок прочитает на старте. Битый или
+// несовпадающий файл — это отказ endpoint'а, а не падение движка в цикле
+// перезапусков, поэтому ошибка отдаётся здесь.
+//
+// Отсутствие файла ошибкой не считается: панель живёт в своём поде и обычно не
+// монтирует сертификат узла. Существование пути проверяет агент узла перед
+// стартом движка (services/agent), где пара действительно лежит на диске.
+func checkCertPair(certPath, keyPath string) error {
+	if _, err := os.Stat(certPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("tls_cert_file %s: %w", certPath, err)
+	}
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
+		return fmt.Errorf("tls_cert_file/tls_key_file %s/%s are not a usable pair: %w", certPath, keyPath, err)
+	}
+	return nil
+}
+
 func parseConfig(raw json.RawMessage) (*Config, error) {
 	c := new(Config)
 	if len(raw) == 0 {
@@ -300,7 +366,7 @@ func clientYAML(c *Config, cred protocol.Credential, host, port, sni string) []b
 		// hysteria's userpass authentication wants "user:password", the same
 		// pair the engine was given on the server side.
 		Auth:      cred.Token + ":" + cred.Secret,
-		TLS:       tlsConfig{SNI: sni, Insecure: c.Insecure},
+		TLS:       tlsConfig{SNI: sni, Insecure: c.selfSigned()},
 		Obfs:      obfs,
 		Socks5:    socks5Config{Listen: "127.0.0.1:1080"},
 		HTTP:      httpConfig{Listen: "127.0.0.1:8080"},
