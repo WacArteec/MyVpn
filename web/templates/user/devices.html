@@ -2,7 +2,7 @@
 <section class="page-head">
   <div><h1>Устройства</h1></div>
   <div class="row">
-    <span class="badge plain">{{len .Devices}} устройств</span>
+    <span class="badge plain">Всего {{len .Devices}}</span>
     {{if not .SubRevoked}}
     <form method="post" action="/devices/rotate" data-confirm="Перевыпустить ссылку? Старая перестанет работать, список устройств обнулится.">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
