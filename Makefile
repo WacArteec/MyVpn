@@ -1,4 +1,5 @@
-# Одна точка входа для сборки, линта и тестов. CI вызывает только make-цели.
+# Одна точка входа для сборки, линта, тестов и доставки. CI вызывает только
+# make-цели: .forgejo/workflows/ci.yml не содержит команд вне этого файла.
 GO ?= go
 
 GOLANGCI_LINT_PACKAGE ?= github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.1
@@ -9,6 +10,15 @@ EXECUTABLE ?= vpn
 LDFLAGS ?= -s -w
 GOTESTFLAGS ?=
 
+# Образы. Тег — sha коммита: агент сверяет свою версию с панелью по 40 hex
+# (heartbeat), короткий тег вроде `latest` там не проходит.
+REGISTRY ?= git.cu3rd.ru/cu3rd
+IMAGE_TAG ?= dev
+
+# Компоненты и приложения, которые из них раскатываются (см. .ci/apps.json).
+DETECT_BASE ?= origin/master
+DETECT_HEAD ?= HEAD
+
 GO_SOURCES := $(shell find . -type f -name '*.go' -not -path './build/*')
 
 .PHONY: all
@@ -17,12 +27,17 @@ all: build
 .PHONY: help
 help:
 	@echo "Make Routines:"
+	@echo " - pr                    CI gate: fmt-check, vet, test"
 	@echo " - build                 build the binary"
+	@echo " - build-web/node        build the container target (VERSION=IMAGE_TAG)"
+	@echo " - publish-web/node      login, build and push the image (CI)"
+	@echo " - image                 build both container targets"
 	@echo " - fmt / fmt-check       format Go (gofumpt) sources"
 	@echo " - lint                  golangci-lint + go vet"
 	@echo " - test                  unit tests"
 	@echo " - checks                tidy-check, fmt-check, security-check"
-	@echo " - image                 build both container targets (web, node)"
+	@echo " - components            printed component map (web / node)"
+	@echo " - detect                what CI would rebuild and deliver for a diff"
 
 .PHONY: build
 build: $(EXECUTABLE)
@@ -77,15 +92,57 @@ security-check:
 test:
 	$(GO) test $(GOTESTFLAGS) ./...
 
+# То же, что гоняет CI на каждый PR и пуш в master. Полный набор (линтер и
+# govulncheck) — в pr-go: он медленнее, поэтому локально по желанию.
+.PHONY: pr
+pr: fmt-check lint-go-vet test
+
+.PHONY: pr-go
+pr-go: deps lint checks test
+
 .PHONY: coverage
 coverage:
 	$(GO) test -coverpkg=./... -coverprofile=coverage.out ./...
 	$(GO) tool cover -func=coverage.out | tail -1
 
-.PHONY: image
-image:
-	docker build --target web -t git.cu3rd.ru/cu3rd/vpn-web:dev .
-	docker build --target node -t git.cu3rd.ru/cu3rd/vpn-node:dev .
+# --- образы ---
+# Один Dockerfile, два таргета: панель (web) и агент узла (node). Цель — имя
+# компонента из .ci/apps.json, поэтому новая цель в CI — это строка в матрице,
+# а не новый шаг.
 
-.PHONY: pr-go
-pr-go: deps lint checks test
+.PHONY: build-web
+build-web:
+	docker build --target web --build-arg VERSION=$(IMAGE_TAG) \
+		-t $(REGISTRY)/vpn-web:$(IMAGE_TAG) .
+
+.PHONY: build-node
+build-node:
+	docker build --target node --build-arg VERSION=$(IMAGE_TAG) \
+		-t $(REGISTRY)/vpn-node:$(IMAGE_TAG) .
+
+.PHONY: image
+image: build-web build-node
+
+# Логин отдельной целью: токен приходит из env (Actions secret), поэтому в
+# выводе make его нет — рецепт заглушён через @.
+.PHONY: registry-login
+registry-login:
+	@test -n "$$REGISTRY_TOKEN" || { echo "REGISTRY_TOKEN is empty" >&2; exit 1; }
+	@printf '%s' "$$REGISTRY_TOKEN" | docker login $(REGISTRY) --username "$$REGISTRY_USER" --password-stdin
+
+.PHONY: publish-web
+publish-web: registry-login build-web
+	docker push $(REGISTRY)/vpn-web:$(IMAGE_TAG)
+
+.PHONY: publish-node
+publish-node: registry-login build-node
+	docker push $(REGISTRY)/vpn-node:$(IMAGE_TAG)
+
+# --- детект изменённых компонентов ---
+.PHONY: components
+components:
+	@python3 .ci/changes.py --list
+
+.PHONY: detect
+detect:
+	@python3 .ci/changes.py --base $(DETECT_BASE) --head $(DETECT_HEAD)

@@ -1,0 +1,4 @@
+{
+  "web": ["web"],
+  "node": ["node", "node-nxs", "node-xgrm"]
+}

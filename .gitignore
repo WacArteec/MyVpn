@@ -7,3 +7,4 @@ coverage.out
 *.db-wal
 .env
 vpn-*.yaml
+__pycache__/
