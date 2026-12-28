@@ -92,11 +92,20 @@ type Heartbeat struct {
 }
 
 // EndpointState is the observed state of one engine instance.
+type ExitReport struct {
+	StatsOK     bool
+	SocksOK     bool
+	DirectBytes int64
+	ProxyBytes  int64
+	LinkBytes   int64
+}
+
 type EndpointState struct {
-	ID     int64  `json:"id"`
-	Engine string `json:"engine"`
-	State  string `json:"state"`
-	Error  string `json:"error,omitempty"`
+	Exit   *ExitReport `json:"exit,omitempty"`
+	ID     int64       `json:"id"`
+	Engine string      `json:"engine"`
+	State  string      `json:"state"`
+	Error  string      `json:"error,omitempty"`
 	// Link is true when the engine reports it is joined to its carrier (the
 	// conference room, the QUIC listener). A running process that never joined
 	// is the failure mode worth surfacing.

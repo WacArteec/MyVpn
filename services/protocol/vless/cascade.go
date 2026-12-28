@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"git.cu3rd.ru/cu3rd/vpn/services/nodeapi"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 )
 
@@ -16,6 +17,9 @@ type reverseTag struct {
 }
 
 type Cascade struct {
+	DirectRU    bool
+	TLSPort     int
+	TLSName     string
 	Resolver    string
 	BlockISPUDP bool
 	UUID        string
@@ -49,7 +53,24 @@ func resolverAddress(value string) (string, error) {
 	return "", fmt.Errorf("укажите IPv4 DNS или URL DoH с IPv4 без логина, порта и параметров")
 }
 
+func (p Cascade) checkPort(c *Config) error {
+	if p.TLSPort != 0 && (c.Security != SecurityReality || p.TLSPort == c.Port || p.TLSPort == c.PublicPort) {
+		return fmt.Errorf("для входа Mihomo требуется отдельный порт и основной вход Reality")
+	}
+	return nil
+}
+
 func (p Cascade) Validate() error {
+	if p.TLSPort != 0 || p.TLSName != "" {
+		if p.TLSPort < 1 || p.TLSPort > 65535 || !strings.Contains(p.TLSName, ".") {
+			return fmt.Errorf("проверьте порт и имя TLS для Mihomo")
+		}
+		for _, label := range strings.Split(p.TLSName, ".") {
+			if !domainLabel.MatchString(label) {
+				return fmt.Errorf("некорректное имя TLS")
+			}
+		}
+	}
 	if _, err := resolverAddress(p.Resolver); err != nil {
 		return err
 	}
@@ -80,7 +101,7 @@ func (p Cascade) Entry(ep protocol.Endpoint, creds []protocol.Credential) (proto
 	if err := p.Validate(); err != nil {
 		return protocol.ServerSpec{}, err
 	}
-	return (Driver{}).server(ep, creds, protocol.ServerOptions{}, p.UUID)
+	return (Driver{}).server(ep, creds, protocol.ServerOptions{}, p)
 }
 
 func (p Cascade) Exit(raw json.RawMessage) (protocol.ServerSpec, error) {
@@ -92,6 +113,9 @@ func (p Cascade) Exit(raw json.RawMessage) (protocol.ServerSpec, error) {
 	}
 	c, err := parseConfig(raw)
 	if err != nil {
+		return protocol.ServerSpec{}, err
+	}
+	if err := p.checkPort(c); err != nil {
 		return protocol.ServerSpec{}, err
 	}
 	host := c.PublicHost
@@ -117,7 +141,11 @@ func (p Cascade) Exit(raw json.RawMessage) (protocol.ServerSpec, error) {
 		direct,
 		{"protocol": "socks", "tag": "isp", "settings": p.Proxy},
 	}}
-	var rules []obj
+	cfg["api"] = obj{"tag": apiTag, "services": []string{"StatsService"}}
+	cfg["stats"] = obj{}
+	cfg["policy"] = obj{"system": obj{"statsOutboundUplink": true, "statsOutboundDownlink": true}}
+	cfg["inbounds"] = []inbound{{Tag: apiTag, Listen: StatsListen, Port: nodeapi.StatsPortPlaceholder, Protocol: "dokodemo-door", Settings: apiSettings{Address: StatsListen}}}
+	rules := []obj{{"type": "field", "inboundTag": []string{apiTag}, "outboundTag": apiTag}}
 	if p.Resolver != "" {
 		resolver, err := resolverAddress(p.Resolver)
 		if err != nil {
@@ -135,5 +163,5 @@ func (p Cascade) Exit(raw json.RawMessage) (protocol.ServerSpec, error) {
 		obj{"type": "field", "inboundTag": []string{"from-ru"}, "outboundTag": "direct"})
 	cfg["routing"] = obj{"domainStrategy": "AsIs", "rules": rules}
 	body, err := json.MarshalIndent(cfg, "", "  ")
-	return protocol.ServerSpec{Engine: Engine, ConfigName: ConfigName, ConfigBody: string(body)}, err
+	return protocol.ServerSpec{Engine: Engine, ConfigName: ConfigName, ConfigBody: string(body), StatsAddr: nodeapi.StatsAddrPlaceholder}, err
 }

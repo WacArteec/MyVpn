@@ -175,3 +175,14 @@ test-docker:
 .PHONY: test-cascade
 test-cascade:
 	sh tests/e2e/panel.sh
+
+.PHONY: test-stack
+test-stack: prod-image
+	sh tests/e2e/stack.sh
+
+.PHONY: prod-image check-deploy
+prod-image:
+	sh deploy/production/build.sh
+
+check-deploy:
+	sh deploy/production/check.sh

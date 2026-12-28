@@ -103,7 +103,7 @@ func (c *statsCollector) collect(ctx context.Context, snapshots []endpointSnapsh
 	seen := make(map[int64]struct{}, len(snapshots))
 	for _, endpoint := range snapshots {
 		seen[endpoint.cfg.ID] = struct{}{}
-		if endpoint.state != nodeapi.StateRunning || endpoint.cfg.StatsAddr == "" {
+		if endpoint.cfg.ReverseExit || endpoint.state != nodeapi.StateRunning || endpoint.cfg.StatsAddr == "" {
 			continue
 		}
 		endpointSamples, link, err := c.collectEndpoint(ctx, endpoint, logger)

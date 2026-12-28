@@ -219,11 +219,12 @@ type Feed struct {
 
 // Server is one rendered endpoint in the feed.
 type Server struct {
-	URI      string
-	Name     string
-	IP       string
-	Protocol string
-	NodeName string
+	EndpointID int64
+	URI        string
+	Name       string
+	IP         string
+	Protocol   string
+	NodeName   string
 	// Role is the endpoint role: foreign or ru. The mihomo renderer splits the
 	// proxies by it, and the URI document is unaffected.
 	Role string
@@ -415,13 +416,14 @@ func (s *Service) BuildFeed(ctx context.Context, sub *subscription.Subscription,
 			uri = withServerLabel(client.URI, ep.Protocol, name)
 		}
 		feed.Servers = append(feed.Servers, Server{
-			URI:      uri,
-			Name:     name,
-			IP:       firstNonEmpty(endpointPublicAddr(ep.Config), nodeAddr[ep.NodeID]),
-			Protocol: ep.Protocol,
-			NodeName: nodeNames[ep.NodeID],
-			Role:     endpoint.NormalizeRole(ep.Role),
-			Proxy:    proxy,
+			EndpointID: ep.ID,
+			URI:        uri,
+			Name:       name,
+			IP:         firstNonEmpty(endpointPublicAddr(ep.Config), nodeAddr[ep.NodeID]),
+			Protocol:   ep.Protocol,
+			NodeName:   nodeNames[ep.NodeID],
+			Role:       endpoint.NormalizeRole(ep.Role),
+			Proxy:      proxy,
 		})
 	}
 	sort.SliceStable(feed.Servers, func(i, j int) bool {

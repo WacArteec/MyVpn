@@ -24,6 +24,10 @@ def echo():
 threading.Thread(target=echo, daemon=True).start()
 
 
+class TestServer(ThreadingHTTPServer):
+    request_queue_size = 32
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         peer = self.client_address[0]
@@ -32,4 +36,4 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(exit_name(peer))
 
 
-ThreadingHTTPServer(("", 8080), Handler).serve_forever()
+TestServer(("", 8080), Handler).serve_forever()

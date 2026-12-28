@@ -345,7 +345,7 @@ func (d Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.
 	proxy := protocol.Proxy{
 		"type":               "vless",
 		"server":             host,
-		"port":               c.Port,
+		"port":               c.PublicPort,
 		"uuid":               uuid,
 		"network":            "tcp",
 		"tls":                true,
@@ -365,10 +365,10 @@ func (d Driver) Proxy(ep protocol.Endpoint, cred protocol.Credential) (protocol.
 
 // Server implements protocol.Driver.
 func (d Driver) Server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions) (protocol.ServerSpec, error) {
-	return d.server(ep, creds, opts, "")
+	return d.server(ep, creds, opts, Cascade{})
 }
 
-func (d Driver) server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions, reverseID string) (protocol.ServerSpec, error) {
+func (d Driver) server(ep protocol.Endpoint, creds []protocol.Credential, opts protocol.ServerOptions, policy Cascade) (protocol.ServerSpec, error) {
 	c, err := parseConfig(ep.Config)
 	if err != nil {
 		return protocol.ServerSpec{}, err
@@ -393,8 +393,8 @@ func (d Driver) server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 		}
 		clients = append(clients, serverClient{ID: uuid, Flow: c.Flow, Email: uuid})
 	}
-	if reverseID != "" {
-		clients = append(clients, serverClient{ID: reverseID, Reverse: &reverseTag{Tag: "to-nl"}})
+	if policy.UUID != "" {
+		clients = append(clients, serverClient{ID: policy.UUID, Reverse: &reverseTag{Tag: "to-nl"}})
 	}
 	statsAddr := opts.StatsAddr
 	if statsAddr == "" {
@@ -415,8 +415,8 @@ func (d Driver) server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 		API:   apiConfig{Tag: apiTag, Services: []string{"StatsService"}},
 		Stats: struct{}{},
 		Policy: policyConfig{System: systemPolicy{
-			StatsInboundUplink: true, StatsInboundDownlink: true,
-			StatsUserUplink: true, StatsUserDownlink: true,
+			StatsInboundUplink: true, StatsInboundDownlink: true}, Levels: map[string]userPolicy{"0": {
+			StatsUserUplink: true, StatsUserDownlink: true},
 		}},
 		Inbounds: []inbound{{
 			Tag:            inboundTag,
@@ -441,9 +441,36 @@ func (d Driver) server(ep protocol.Endpoint, creds []protocol.Credential, opts p
 			Type: "field", InboundTag: []string{apiTag}, OutboundTag: apiTag,
 		}}},
 	}
-	if reverseID != "" {
+	if policy.UUID != "" {
 		config.Outbounds = []outbound{{Protocol: "blackhole", Tag: "block"}}
 		config.Routing.Rules = append(config.Routing.Rules, routingRule{Type: "field", InboundTag: []string{inboundTag}, OutboundTag: "to-nl"})
+	}
+	if policy.TLSPort != 0 {
+		if err := policy.checkPort(c); err != nil {
+			return protocol.ServerSpec{}, err
+		}
+		entry := config.Inbounds[0]
+		entry.Port = policy.TLSPort
+		entry.Tag = "mihomo-tls"
+		normal := append([]serverClient(nil), clients[:len(creds)]...)
+		if normal == nil {
+			normal = []serverClient{}
+		}
+		for i := range normal {
+			normal[i].Flow = ""
+		}
+		entry.Settings = serverSettings{Clients: normal, Decryption: "none"}
+		entry.StreamSettings = &serverStream{Network: "tcp", Security: "tls", TLSSettings: map[string]any{
+			"certificates": []map[string]string{{"certificateFile": "/etc/myvpn/tls/fullchain.pem", "keyFile": "/etc/myvpn/tls/privkey.pem"}},
+		}}
+		config.Inbounds = append(config.Inbounds, entry)
+		config.Routing.Rules[1].InboundTag = append(config.Routing.Rules[1].InboundTag, entry.Tag)
+	}
+	if policy.UUID != "" {
+		// Keep the API rule first. Filter only traffic identified by sniffing.
+		forward := config.Routing.Rules[1]
+		config.Routing.Rules[1] = routingRule{Type: "field", InboundTag: forward.InboundTag, Protocol: []string{"bittorrent"}, OutboundTag: "block"}
+		config.Routing.Rules = append(config.Routing.Rules, forward)
 	}
 	body, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
@@ -612,15 +639,19 @@ type apiConfig struct {
 type systemPolicy struct {
 	StatsInboundUplink   bool `json:"statsInboundUplink"`
 	StatsInboundDownlink bool `json:"statsInboundDownlink"`
-	StatsUserUplink      bool `json:"statsUserUplink"`
-	StatsUserDownlink    bool `json:"statsUserDownlink"`
+}
+type userPolicy struct {
+	StatsUserUplink   bool `json:"statsUserUplink"`
+	StatsUserDownlink bool `json:"statsUserDownlink"`
 }
 
 type policyConfig struct {
-	System systemPolicy `json:"system"`
+	System systemPolicy          `json:"system"`
+	Levels map[string]userPolicy `json:"levels"`
 }
 
 type routingRule struct {
+	Protocol    []string `json:"protocol,omitempty"`
 	Type        string   `json:"type"`
 	InboundTag  []string `json:"inboundTag"`
 	OutboundTag string   `json:"outboundTag"`
@@ -636,6 +667,7 @@ type outbound struct {
 }
 
 type serverStream struct {
+	TLSSettings     map[string]any `json:"tlsSettings,omitempty"`
 	Network         string         `json:"network"`
 	Security        string         `json:"security"`
 	RealitySettings *realityServer `json:"realitySettings,omitempty"`

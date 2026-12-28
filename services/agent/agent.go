@@ -237,6 +237,7 @@ func (a *nodeAgent) collectUsage(ctx context.Context) error {
 
 func (a *nodeAgent) sendHeartbeat(ctx context.Context) error {
 	states := a.supervisor.states()
+	collectExitReports(ctx, states, a.supervisor.snapshots())
 	// Тело — ровно контрактный тип: панель разбирает JSON строго и на любом
 	// лишнем поле отвечает 400, то есть heartbeat не доходит вообще.
 	beat := nodeapi.Heartbeat{Version: setting.Version, Endpoints: states}

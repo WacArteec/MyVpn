@@ -1,0 +1,128 @@
+name: myvpn-stack
+x-panel: &panel
+  VPN_SECRET_KEY: ${SESSION_KEY:?}
+  VPN_ENC_KEYS: lab:${ENC_KEY:?}
+  VPN_DB_TYPE: postgres
+  VPN_INITIAL_ACCESS: restricted
+  VPN_DB_DSN: postgres://lab:${DB_PASS:?}@db:5432/lab?sslmode=disable
+  VPN_APP_URL: http://panel:3000
+  VPN_SUPERADMIN: stack-lab
+  VPN_OIDC_CLIENT_ID: lab
+  VPN_OIDC_CLIENT_SECRET: lab
+  VPN_OIDC_AUTH_URL: http://oidc.invalid/auth
+  VPN_OIDC_TOKEN_URL: http://oidc.invalid/token
+  VPN_OIDC_USERINFO_URL: http://oidc.invalid/user
+x-agent: &agent
+  image: myvpn:local
+  command: [node]
+  read_only: true
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  depends_on:
+    panel: {condition: service_healthy}
+  tmpfs: [/tmp]
+services:
+  db:
+    image: postgres:17-alpine
+    environment: {POSTGRES_DB: lab, POSTGRES_USER: lab, POSTGRES_PASSWORD: "${DB_PASS:?}"}
+    tmpfs: [/var/lib/postgresql/data]
+    networks: [control]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lab"]
+      interval: 2s
+      retries: 20
+  seed:
+    image: python:3.13-alpine
+    command: [/stack]
+    environment:
+      <<: *panel
+      RU_TOKEN: ${RU_TOKEN:?}
+      NL_TOKEN: ${NL_TOKEN:?}
+      FEED_TOKEN: ${FEED_TOKEN:?}
+    volumes: ["${BIN}/stack:/stack:ro"]
+    networks: [control]
+    depends_on:
+      db: {condition: service_healthy}
+  panel:
+    image: myvpn:local
+    command: [web]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    environment: *panel
+    networks: [control]
+    depends_on:
+      seed: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD","/app/vpn","health"]
+      interval: 2s
+      retries: 15
+  ru:
+    <<: *agent
+    volumes: ["${LAB}/key:/etc/myvpn/tls/privkey.pem:ro","${LAB}/cert:/etc/myvpn/tls/fullchain.pem:ro"]
+    environment: {VPN_PANEL_URL: "http://panel:3000", VPN_NODE_TOKEN: "${RU_TOKEN:?}", VPN_NODE_STATE_DIR: /tmp/state}
+    networks:
+      control:
+      access:
+        ipv4_address: 172.30.250.10
+  nl:
+    <<: *agent
+    volumes: ["${BIN}/stack:/lab/xray:ro"]
+    environment: {VPN_PANEL_URL: "http://panel:3000", VPN_NODE_TOKEN: "${NL_TOKEN:?}", VPN_NODE_STATE_DIR: /tmp/state, VPN_NODE_ENGINES_DIR: /lab}
+    networks: [control, access, exit]
+  fetch:
+    image: python:3.13-alpine
+    environment: {FEED_TOKEN: "${FEED_TOKEN:?}"}
+    networks: [control]
+    command: [python, /fetch.py]
+    volumes: ["./fetch.py:/fetch.py:ro","${LAB}/profile:/profile"]
+    depends_on:
+      panel: {condition: service_healthy}
+  client:
+    image: metacubex/mihomo@sha256:56cc59a16cd78486be9d02b48a3d43ce2581c49e3392f16022ce8b79a6599cfd
+    command: ["-f","/profile/client.yaml"]
+    environment: {SSL_CERT_FILE: /lab.crt}
+    volumes: ["${LAB}/profile:/profile:ro","${LAB}/cert:/lab.crt:ro"]
+    networks: [access]
+    depends_on:
+      fetch: {condition: service_completed_successfully}
+  probe:
+    image: python:3.13-alpine
+    profiles: [test]
+    network_mode: service:client
+    environment: {SOCKS_HOST: 127.0.0.1, SOCKS_PORT: "7890"}
+    volumes: ["../../tests/e2e/probe.py:/probe.py:ro"]
+    entrypoint: [python, /probe.py]
+  isp:
+    image: ghcr.io/xtls/xray-core:26.12.22
+    command: [run, -c, /isp.json]
+    volumes: ["${LAB}/isp.json:/isp.json:ro"]
+    networks: [exit]
+  site:
+    image: python:3.13-alpine
+    command: [python,/site.py]
+    volumes: ["../local/site.py:/site.py:ro","${LAB}/tls.pem:/tls.pem:ro"]
+    networks:
+      access: {aliases: [site.test]}
+  dns:
+    image: python:3.13-alpine
+    command: [/resolver, web.test]
+    volumes: ["${BIN}/resolver:/resolver:ro","${LAB}/tls.pem:/dns.pem:ro"]
+    networks:
+      exit: {ipv4_address: 172.30.251.11}
+  target:
+    image: python:3.13-alpine
+    command: [python,/target.py]
+    volumes: ["../local/target.py:/target.py:ro"]
+    networks:
+      exit: {ipv4_address: 172.30.251.10, aliases: [ai.test]}
+networks:
+  control: {internal: true}
+  access:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.250.0/24}]
+  exit:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.251.0/24}]

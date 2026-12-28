@@ -343,3 +343,17 @@ func TestMihomoYAMLDisabledProfile(t *testing.T) {
 	assert.Equal(t, []string{"MATCH,PROXY"}, config.Rules)
 	assert.False(t, strings.Contains(body, "rule-providers"), "без профиля провайдеров нет")
 }
+
+func TestCascadePinnedRules(t *testing.T) {
+	f := mihomoFixture(0)
+	f.Servers[1].EndpointID = 42
+	in := mihomoInput()
+	in.CascadeDomains = map[int64][]string{42: {"ai.test", "api.ai.test"}}
+	body, err := f.MihomoYAML(in)
+	require.NoError(t, err)
+	rules := parseMihomo(t, body).Rules
+	require.Equal(t, "AND,((NETWORK,UDP),(DOMAIN-SUFFIX,api.ai.test)),REJECT", rules[0])
+	require.Equal(t, "DOMAIN-SUFFIX,api.ai.test,nxs · VLESS", rules[1])
+	require.Equal(t, "DOMAIN-SUFFIX,ai.test,nxs · VLESS", rules[3])
+	require.Contains(t, body, "allow-lan: false")
+}

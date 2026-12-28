@@ -1,0 +1,18 @@
+name: myvpn-node
+services:
+  agent:
+    image: ${MYVPN_IMAGE:-myvpn:local}
+    command: [node]
+    restart: unless-stopped
+    stop_grace_period: 25s
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes: [state:/home/nonroot]
+    environment:
+      VPN_NODE_STATE_DIR: /home/nonroot/state
+      VPN_PANEL_URL: ${VPN_PANEL_URL:?}
+      VPN_NODE_TOKEN: ${VPN_NODE_TOKEN:?}
+volumes:
+  state:

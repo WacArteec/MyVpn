@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.cu3rd.ru/cu3rd/vpn/models/cascade"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
@@ -76,7 +77,7 @@ func (h *Handlers) appendExits(ctx context.Context, id int64, cfg *nodeapi.Confi
 		if err != nil {
 			return err
 		}
-		cfg.Endpoints = append(cfg.Endpoints, nodeapi.EndpointConfig{ReverseExit: true, ID: ep.ID, Name: "Reverse " + ep.Name, Engine: spec.Engine, Protocol: vless.Kind, ConfigName: spec.ConfigName, ConfigBody: spec.ConfigBody})
+		cfg.Endpoints = append(cfg.Endpoints, nodeapi.EndpointConfig{ReverseExit: true, StatsAddr: spec.StatsAddr, ID: ep.ID, Name: "Reverse " + ep.Name, Engine: spec.Engine, Protocol: vless.Kind, ConfigName: spec.ConfigName, ConfigBody: spec.ConfigBody})
 	}
 	return nil
 }
@@ -140,7 +141,18 @@ func (h *Handlers) adminCascade(w http.ResponseWriter, r *http.Request) {
 			h.adminError(w, r, err)
 			return
 		}
+		report, err := cascade.Latest(ctx, id, exit)
+		if err != nil {
+			h.adminError(w, r, err)
+			return
+		}
 		h.render(w, r, "admin/cascade.html", struct {
+			DirectRU bool
+			Report   *cascade.Report
+			Stale    bool
+			TLSName  string
+			TLSPort  int
+			Presets  []vless.DomainPreset
 			web.Base
 			Entry                       *endpoint.Endpoint
 			Nodes                       []*node.Node
@@ -149,7 +161,7 @@ func (h *Handlers) adminCascade(w http.ResponseWriter, r *http.Request) {
 			Resolver                    string
 			BlockISPUDP                 bool
 			Port                        int
-		}{h.adminBase(w, r, "Каскад VLESS"), ep, nodes, exit, p.Proxy.Address, p.Proxy.User, strings.Join(p.Domains, "\n"), p.Resolver, p.BlockISPUDP, p.Proxy.Port})
+		}{p.DirectRU, report, report == nil || time.Now().Unix()-report.Observed > 90, p.TLSName, p.TLSPort, vless.DomainPresets(), h.adminBase(w, r, "Каскад VLESS"), ep, nodes, exit, p.Proxy.Address, p.Proxy.User, strings.Join(p.Domains, "\n"), p.Resolver, p.BlockISPUDP, p.Proxy.Port})
 		return
 	}
 	if !h.checkCSRF(w, r) {
@@ -181,12 +193,26 @@ func (h *Handlers) adminCascade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	p.DirectRU = r.PostFormValue("direct_ru") == "yes"
+	p.TLSName = strings.ToLower(strings.TrimSpace(r.PostFormValue("tls_name")))
+	p.TLSPort = 0
+	if port := r.PostFormValue("tls_port"); port != "" {
+		p.TLSPort, err = strconv.Atoi(port)
+		if err != nil || p.TLSPort < 1 {
+			h.fail(w, r, 400, "Некорректный TLS-порт")
+			return
+		}
+	}
 	p.Resolver = strings.TrimSpace(r.PostFormValue("resolver"))
 	p.BlockISPUDP = r.PostFormValue("block_isp_udp") == "yes"
 	p.Proxy = proxy
-	p.Domains = strings.Fields(strings.ToLower(r.PostFormValue("domains")))
+	p.Domains = vless.MergeDomains(r.PostFormValue("domains"), r.PostForm["preset"])
 	if err := p.Validate(); err != nil {
 		h.fail(w, r, 400, err.Error())
+		return
+	}
+	if _, err := p.Exit(json.RawMessage(ep.Config)); err != nil {
+		h.fail(w, r, 400, "Проверьте конфигурацию VLESS и убедитесь, что порт Mihomo отличается от порта Reality")
 		return
 	}
 	if err := h.saveCascade(ctx, ep, next, p); err != nil {

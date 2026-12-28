@@ -1,0 +1,45 @@
+name: myvpn-panel
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: myvpn
+      POSTGRES_DB: myvpn
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "myvpn"]
+      interval: 5s
+      retries: 20
+  panel:
+    image: ${MYVPN_IMAGE:-myvpn:local}
+    command: [web]
+    healthcheck:
+      test: ["CMD", "/app/vpn", "health"]
+      interval: 15s
+      retries: 5
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db: {condition: service_healthy}
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      VPN_DB_TYPE: postgres
+      VPN_INITIAL_ACCESS: restricted
+      VPN_DB_DSN: postgres://myvpn:${DB_PASSWORD:?}@db:5432/myvpn?sslmode=disable
+      VPN_APP_URL: ${VPN_APP_URL:?}
+      VPN_SECRET_KEY: ${VPN_SECRET_KEY:?}
+      VPN_ENC_KEYS: ${VPN_ENC_KEYS:?}
+      VPN_SUPERADMIN: ${VPN_SUPERADMIN:?}
+      VPN_OIDC_CLIENT_ID: ${VPN_OIDC_CLIENT_ID:?}
+      VPN_OIDC_CLIENT_SECRET: ${VPN_OIDC_CLIENT_SECRET:?}
+      VPN_OIDC_AUTH_URL: ${VPN_OIDC_AUTH_URL:?}
+      VPN_OIDC_TOKEN_URL: ${VPN_OIDC_TOKEN_URL:?}
+      VPN_OIDC_USERINFO_URL: ${VPN_OIDC_USERINFO_URL:?}
+      VPN_ALERT_CHAT_ID: ${VPN_ALERT_CHAT_ID:-}
+volumes:
+  database:

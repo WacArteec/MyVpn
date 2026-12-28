@@ -8,3 +8,9 @@ coverage.out
 .env
 vpn-*.yaml
 __pycache__/
+
+# Local deployment credentials
+/deploy/production/*.env
+/deploy/production/*.pem
+/deploy/production/*.key
+/deploy/production/*.dump

@@ -3,12 +3,17 @@ package subscription
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"sort"
 	"strings"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/cascade"
 	routemodel "git.cu3rd.ru/cu3rd/vpn/models/routing"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
+	"git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
 
 	"gopkg.in/yaml.v3"
 )
@@ -37,10 +42,12 @@ func IsMihomo(userAgent string) bool {
 // MihomoInput is the routing configuration the YAML is rendered from. It comes
 // from the database, not from code: a new rule is a row.
 type MihomoInput struct {
-	Profile  *routemodel.Profile
-	Groups   []*routemodel.Group
-	RuleSets []*routemodel.RuleSet
-	Rules    []*routemodel.Rule
+	DirectRU       bool
+	CascadeDomains map[int64][]string
+	Profile        *routemodel.Profile
+	Groups         []*routemodel.Group
+	RuleSets       []*routemodel.RuleSet
+	Rules          []*routemodel.Rule
 	// RulesBaseURL is the prefix of the public list route, so a rule-provider
 	// points at the panel and never at the upstream.
 	RulesBaseURL string
@@ -49,6 +56,48 @@ type MihomoInput struct {
 // MihomoFeed renders one subscription as a mihomo/clash YAML config with the
 // separate-tunneling rules of the active profile.
 func (s *Service) MihomoFeed(ctx context.Context, feed *Feed) (string, error) {
+	copyFeed := *feed
+	copyFeed.Servers = append([]Server(nil), feed.Servers...)
+	feed = &copyFeed
+	directRU := false
+	domains := map[int64][]string{}
+	for i, server := range feed.Servers {
+		if server.EndpointID == 0 || server.Protocol != vless.Kind {
+			continue
+		}
+		link, err := cascade.Get(ctx, server.EndpointID)
+		if err != nil {
+			return "", err
+		}
+		if link == nil {
+			continue
+		}
+		if server.Proxy == nil || strings.ContainsAny(server.Name, ",\r\n") {
+			return "", fmt.Errorf("invalid cascade proxy name or configuration")
+		}
+		raw, err := s.keyring.Open(link.Payload, link.KeyID)
+		if err != nil {
+			return "", err
+		}
+		var policy vless.Cascade
+		if err = json.Unmarshal([]byte(raw), &policy); err != nil {
+			return "", err
+		}
+		if err = policy.Validate(); err != nil {
+			return "", err
+		}
+		if policy.TLSPort != 0 {
+			proxy := maps.Clone(server.Proxy)
+			delete(proxy, "reality-opts")
+			delete(proxy, "flow")
+			proxy["port"] = policy.TLSPort
+			proxy["servername"] = policy.TLSName
+			proxy["tls"] = true
+			feed.Servers[i].Proxy = proxy
+		}
+		directRU = directRU || policy.DirectRU
+		domains[server.EndpointID] = policy.Domains
+	}
 	profile, err := routemodel.DefaultProfile(ctx)
 	if err != nil {
 		return "", err
@@ -58,7 +107,7 @@ func (s *Service) MihomoFeed(ctx context.Context, feed *Feed) (string, error) {
 		// Профиль выключен: клиент получает тот же набор прокси и одну
 		// группу без правил разделения. Российский выход по умолчанию при
 		// этом не выбирается — правило выключено осознанно.
-		return feed.MihomoYAML(MihomoInput{
+		return feed.MihomoYAML(MihomoInput{CascadeDomains: domains,
 			Profile: profile,
 			Groups: []*routemodel.Group{{
 				Name: "PROXY", Kind: routemodel.KindSelect, Members: `["{{foreign}}"]`,
@@ -73,8 +122,8 @@ func (s *Service) MihomoFeed(ctx context.Context, feed *Feed) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return feed.MihomoYAML(MihomoInput{
-		Profile: doc.Profile, Groups: doc.Groups, RuleSets: doc.RuleSets,
+	return feed.MihomoYAML(MihomoInput{CascadeDomains: domains,
+		DirectRU: directRU, Profile: doc.Profile, Groups: doc.Groups, RuleSets: doc.RuleSets,
 		Rules: doc.Rules, RulesBaseURL: base,
 	})
 }
@@ -120,6 +169,44 @@ func (f *Feed) MihomoYAML(in MihomoInput) (string, error) {
 	providers := mihomoProviders(in.RuleSets, in.RulesBaseURL)
 	rules := mihomoRules(in.Rules, providers)
 
+	// Prefer the most specific domain. Pin it to its entry even if the
+	// general proxy group also offers single-hop servers.
+	type route struct{ domain, server string }
+	var pinned []route
+	seen := map[string]bool{}
+	for _, server := range f.Servers {
+		for _, domain := range in.CascadeDomains[server.EndpointID] {
+			if !seen[domain] {
+				seen[domain] = true
+				pinned = append(pinned, route{domain, server.Name})
+			}
+		}
+	}
+	sort.SliceStable(pinned, func(i, j int) bool { return len(pinned[i].domain) > len(pinned[j].domain) })
+	var prefix []string
+	for _, r := range pinned {
+		// Mihomo XUDP resolves destinations before forwarding. Never let a
+		// domain-only ISP policy silently use the ordinary IP route.
+		prefix = append(prefix, "AND,((NETWORK,UDP),(DOMAIN-SUFFIX,"+r.domain+")),REJECT", "DOMAIN-SUFFIX,"+r.domain+","+r.server)
+	}
+	if in.DirectRU {
+		// Keep provider exceptions (including blocked Russian sites) ahead
+		// of the domestic fallback. Never affect the disabled profile.
+		var split []string
+		inserted := false
+		for _, line := range rules {
+			if !inserted && (strings.HasPrefix(line, "RULE-SET,geosite-ru,") || strings.HasPrefix(line, "RULE-SET,geoip-for-ru,") || strings.HasPrefix(line, "MATCH,")) {
+				split = append(split, "DOMAIN-SUFFIX,ru,DIRECT", "DOMAIN-SUFFIX,xn--p1ai,DIRECT")
+				inserted = true
+			}
+			if strings.HasPrefix(line, "RULE-SET,geosite-ru,") || strings.HasPrefix(line, "RULE-SET,geoip-for-ru,") {
+				line = line[:strings.LastIndex(line, ",")+1] + "DIRECT"
+			}
+			split = append(split, line)
+		}
+		rules = split
+	}
+	rules = append(prefix, rules...)
 	config := mihomoConfig{
 		MixedPort:         7890,
 		AllowLAN:          true,
@@ -155,6 +242,16 @@ func (f *Feed) MihomoYAML(in MihomoInput) (string, error) {
 		ProxyGroups:   groups,
 		RuleProviders: providers,
 		Rules:         rules,
+	}
+	if len(pinned) > 0 {
+		// DoH for proxied destinations follows the selected cascade. Keep
+		// server-address bootstrap and explicit DIRECT names independent.
+		for i := range config.DNS.Nameserver {
+			config.DNS.Nameserver[i] += "#" + pinned[0].server
+		}
+		config.AllowLAN = false
+		config.BindAddress = "127.0.0.1"
+		config.Sniffer.Sniff["QUIC"] = mihomoSniffPorts{Ports: []string{"443", "8443"}}
 	}
 	if len(providers) == 0 {
 		config.RuleProviders = nil

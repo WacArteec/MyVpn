@@ -1,5 +1,6 @@
 {{define "content"}}
 {{template "admin_nav" .}}
+{{if .Exit}}<section class="card"><div class="card-body"><h2>Выходной узел</h2>{{if .Stale}}<p>Нет свежего отчёта за последние 90 секунд.</p>{{else}}{{with .Report}}<p>Xray · {{.Engine}} · SOCKS5 · {{if .SocksOK}}метод авторизации принят{{else}}нет ответа или отказ{{end}} · {{ago .Observed}}</p>{{if .StatsOK}}<p>Байты с запуска Xray · туннель {{.LinkBytes}} · прямой выход {{.DirectBytes}} · ISP {{.ProxyBytes}}</p>{{else}}<p>Счётчики недоступны</p>{{end}}{{end}}{{end}}<p class="dim">Проверка SOCKS5 без пароля. Доступность целевого сайта проверяется отдельно.</p></div></section>{{end}}
 <section class="page-head"><h1>Каскад · {{.Entry.Name}}</h1></section>
 <section class="card"><div class="card-body">
 <p>Клиенты подключаются к этой точке. Выходной узел сам открывает обратный туннель. В подписке точка получит роль «Зарубежный».</p>
@@ -9,14 +10,23 @@
 <option value="">Выберите узел</option>
 {{range .Nodes}}{{if ne .ID $.Entry.NodeID}}<option value="{{.ID}}" {{if eq .ID $.Exit}}selected{{end}}>{{.Name}}</option>{{end}}{{end}}
 </select></label>
+<h2>Дополнительный вход Mihomo</h2>
+<p>Для совместимости с новым Xray укажите отдельный порт VLESS TLS и имя из сертификата RU. Сначала установите fullchain.pem и privkey.pem в /etc/myvpn/tls. Без обоих полей сохраняется текущий профиль.</p>
+<label>Имя TLS<input class="input" name="tls_name" value="{{.TLSName}}"></label>
+<label>Порт TLS<input class="input" name="tls_port" type="number" min="1" max="65535" value="{{if .TLSPort}}{{.TLSPort}}{{end}}"></label>
 <h2>SOCKS5</h2>
 <label>Хост<input class="input" name="address" required value="{{.Address}}"></label>
 <label>Порт<input class="input" type="number" name="port" min="1" max="65535" required value="{{if .Port}}{{.Port}}{{else}}1080{{end}}"></label>
 <label>Логин<input class="input" name="user" value="{{.ProxyUser}}" autocomplete="off"></label>
 <label>Пароль<input class="input" type="password" name="password" autocomplete="new-password"></label>
 <p class="dim">При смене узла, адреса, порта или логина введите пароль заново. Для прокси без авторизации оставьте оба поля пустыми.</p>
-<label>Домены через SOCKS5, включая поддомены<textarea class="input" rows="8" name="domains" required placeholder="ai.test">{{.Domains}}</textarea></label>
+<fieldset><legend>Добавить готовые списки при сохранении</legend>
+{{range .Presets}}<p><label><input type="checkbox" name="preset" value="{{.Name}}"> {{.Label}}</label><br><small>{{.Domains}}</small></p>{{end}}
+<p class="dim">Домены добавятся в поле ниже без повторов. Для удаления отредактируйте список. Вход Google может затронуть и другие приложения.</p></fieldset>
+<label>Домены через SOCKS5, включая поддомены<textarea class="input" rows="8" name="domains" placeholder="ai.test">{{.Domains}}</textarea></label>
 <h2>DNS и UDP</h2>
+<label><input type="checkbox" name="direct_ru" value="yes" {{if .DirectRU}}checked{{end}}> Через домашний IP для российских ресурсов в Mihomo</label>
+<p class="dim">Действует на весь профиль с включённым разделением трафика. Для доменов ISP в Mihomo используется TCP, UDP отклоняется до отправки. Настройка UDP ниже относится к клиентам, передающим доменное имя на сервер.</p>
 <label>DNS прямого выхода<input class="input" name="resolver" value="{{.Resolver}}" placeholder="https://1.1.1.1/dns-query"></label>
 <p class="dim">Оставьте поле пустым для системного DNS выходного узла. IPv4 задаёт обычный DNS, HTTPS с IPv4 — зашифрованный DoH. При заданном DNS используются только A-записи без перехода на системный DNS. Имена из списка выше разрешает SOCKS5.</p>
 <label><input type="checkbox" name="block_isp_udp" value="yes" {{if .BlockISPUDP}}checked{{end}}> Блокировать UDP для доменов SOCKS5, если прокси работает только с TCP</label>

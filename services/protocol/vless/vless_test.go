@@ -308,7 +308,11 @@ func TestServerRendersXrayConfig(t *testing.T) {
 				t.Fatalf("api inbound = %v, want %s on %s with the node's port", api, apiTag, StatsListen)
 			}
 			policy := config["policy"].(map[string]any)["system"].(map[string]any)
-			for _, flag := range []string{"statsInboundUplink", "statsInboundDownlink", "statsUserUplink", "statsUserDownlink"} {
+			level := config["policy"].(map[string]any)["levels"].(map[string]any)["0"].(map[string]any)
+			if level["statsUserUplink"] != true || level["statsUserDownlink"] != true {
+				t.Fatal("missing user counters on level 0")
+			}
+			for _, flag := range []string{"statsInboundUplink", "statsInboundDownlink"} {
 				if policy[flag] != true {
 					t.Errorf("policy.%s = %v, want true", flag, policy[flag])
 				}

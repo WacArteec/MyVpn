@@ -22,6 +22,7 @@ var App = &cli.Command{
 	},
 	Commands: []*cli.Command{
 		webCommand,
+		healthCommand,
 		nodeCommand,
 		migrateCommand,
 		adminCommand,

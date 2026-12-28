@@ -12,9 +12,13 @@
   "policy": {
     "system": {
       "statsInboundUplink": true,
-      "statsInboundDownlink": true,
-      "statsUserUplink": true,
-      "statsUserDownlink": true
+      "statsInboundDownlink": true
+    },
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+      }
     }
   },
   "inbounds": [

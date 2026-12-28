@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,4 +27,27 @@ func TestCascadeDNS(t *testing.T) {
 		}
 		require.NotContains(t, spec.ConfigBody, `"network": "udp"`)
 	}
+}
+
+func TestCascadeTLS(t *testing.T) {
+	p := Cascade{UUID: testUUID, Domains: []string{"ai.test"}, Proxy: SOCKS{Address: "isp", Port: 1080}, TLSPort: 9443, TLSName: "vpn.test"}
+	userID, err := NewUUID()
+	require.NoError(t, err)
+	spec, err := p.Entry(protocol.Endpoint{Config: json.RawMessage(testEndpoint)}, []protocol.Credential{{Secret: userID}})
+	require.NoError(t, err)
+	var doc struct {
+		Inbounds []struct {
+			Tag      string
+			Settings struct{ Clients []serverClient }
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(spec.ConfigBody), &doc))
+	require.Len(t, doc.Inbounds, 3)
+	require.Len(t, doc.Inbounds[0].Settings.Clients, 2)
+	require.Equal(t, []serverClient{{ID: userID, Email: userID}}, doc.Inbounds[2].Settings.Clients)
+	require.Contains(t, spec.ConfigBody, "bittorrent")
+	p.TLSPort = 8443
+	_, err = p.Exit(json.RawMessage(testEndpoint))
+	require.Error(t, err)
+	require.Equal(t, []string{"ai.test", "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"}, MergeDomains("AI.test. chatgpt.com", []string{"openai"}))
 }

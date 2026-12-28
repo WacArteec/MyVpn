@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/cascade"
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
 	"git.cu3rd.ru/cu3rd/vpn/models/endpoint"
 	"git.cu3rd.ru/cu3rd/vpn/models/node"
@@ -227,6 +228,14 @@ func (h *Handlers) nodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// владельцем, поэтому чужой токен сюда не попадёт.
 	now := time.Now()
 	for _, state := range beat.Endpoints {
+		if x := state.Exit; x != nil {
+			err := cascade.Record(ctx, cascade.Report{EntryID: state.ID, ExitID: owner.ID, Engine: state.State, Observed: now.Unix(), StatsOK: x.StatsOK, SocksOK: x.SocksOK, DirectBytes: x.DirectBytes, ProxyBytes: x.ProxyBytes, LinkBytes: x.LinkBytes})
+			if err != nil {
+				nodeServerError(w, r, "record exit", err)
+				return
+			}
+			continue
+		}
 		err := endpoint.RecordState(ctx, owner.ID, state.ID, state.State, clip(state.Error, nodeMaxLastError), now)
 		if err != nil {
 			nodeServerError(w, r, "record endpoint state", err)

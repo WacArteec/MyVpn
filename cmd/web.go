@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	"git.cu3rd.ru/cu3rd/vpn/models/kv"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
@@ -42,6 +43,12 @@ func runWeb(ctx context.Context, logLevel string) error {
 	}
 	if err := db.InitEngine(ctx); err != nil {
 		return fmt.Errorf("database: %w", err)
+	}
+	if os.Getenv("VPN_INITIAL_ACCESS") == "restricted" {
+		// Only bootstrap an unset policy. Later changes belong to the admin UI.
+		if _, err := db.GetEngine(ctx).Exec(`INSERT INTO settings ("key",value,updated_unix) VALUES (?,?,?) ON CONFLICT ("key") DO NOTHING`, kv.KeyAccessMode, "restricted", time.Now().Unix()); err != nil {
+			return fmt.Errorf("initial access: %w", err)
+		}
 	}
 	keyring, err := crypto.NewKeyring(setting.EncKeys...)
 	if err != nil {

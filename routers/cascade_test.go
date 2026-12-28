@@ -89,7 +89,7 @@ func TestCascadeAPI(t *testing.T) {
 			"client":   strings.ReplaceAll(client.ConfigBody, "127.0.0.1", "0.0.0.0"),
 		}
 		for name, body := range files {
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name+".json"), []byte(body), 0644))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name+".json"), []byte(strings.ReplaceAll(body, nodeapi.StatsPortPlaceholder, "10085")), 0644))
 		}
 	}
 	require.NoError(t, endpoint.SetEnabled(ctx, ep.ID, false))
@@ -119,4 +119,28 @@ func TestCascadeForm(t *testing.T) {
 	form.Set("address", "different.test")
 	require.Equal(t, 400, adminForm(t, f, path, form).Code)
 	require.Equal(t, 303, adminForm(t, f, path, url.Values{"remove": {"yes"}}).Code)
+}
+
+func TestCascadeReportOwnership(t *testing.T) {
+	f := newNodeFixture(t)
+	ctx := f.ctx
+	exit, token := newNode(t, ctx, "exit")
+	ep, err := endpoint.Create(ctx, f.node.ID, "entry", vless.Kind, vlessEndpointNoneConfig)
+	require.NoError(t, err)
+	h := Handlers{Keyring: f.keyring}
+	uuid, err := vless.NewUUID()
+	require.NoError(t, err)
+	require.NoError(t, h.saveCascade(ctx, ep, exit.ID, vless.Cascade{UUID: uuid, Domains: []string{"ai.test"}, Proxy: vless.SOCKS{Address: "isp", Port: 1080}}))
+	beat := nodeapi.Heartbeat{Endpoints: []nodeapi.EndpointState{{ID: ep.ID, Engine: "xray", State: "running", Exit: &nodeapi.ExitReport{StatsOK: true, SocksOK: true, DirectBytes: 12, ProxyBytes: 34}}}}
+	body, err := json.Marshal(beat)
+	require.NoError(t, err)
+	require.Equal(t, 204, f.call(t, "POST", nodeapi.PathHeartbeat, f.nodeToken, body).Code)
+	report, err := cascade.Latest(ctx, ep.ID, exit.ID)
+	require.NoError(t, err)
+	require.Nil(t, report)
+	require.Equal(t, 204, f.call(t, "POST", nodeapi.PathHeartbeat, token, body).Code)
+	report, err = cascade.Latest(ctx, ep.ID, exit.ID)
+	require.NoError(t, err)
+	require.NotNil(t, report)
+	require.Equal(t, int64(34), report.ProxyBytes)
 }

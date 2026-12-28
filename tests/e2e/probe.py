@@ -1,12 +1,17 @@
+import os
+import concurrent.futures
 import http.client
+import ipaddress
 import socket
 import secrets
 import sys
 import time
 
+SOCKS = (os.getenv("SOCKS_HOST", "client"), int(os.getenv("SOCKS_PORT", "1080")))
+
 
 def request(host):
-    with socket.create_connection(("client", 1080), timeout=3) as sock:
+    with socket.create_connection(SOCKS, timeout=3) as sock:
         sock.sendall(bytes([5, 1, 0]))
         if sock.recv(2, socket.MSG_WAITALL) != bytes([5, 0]):
             raise RuntimeError("SOCKS handshake failed")
@@ -22,7 +27,7 @@ def request(host):
 
 
 def udp_request(host):
-    with socket.create_connection(("client", 1080), timeout=3) as ctrl, socket.socket(
+    with socket.create_connection(SOCKS, timeout=3) as ctrl, socket.socket(
         socket.AF_INET, socket.SOCK_DGRAM
     ) as udp:
         ctrl.sendall(bytes([5, 1, 0]))
@@ -33,8 +38,12 @@ def udp_request(host):
         if reply[:4] != bytes([5, 0, 0, 1]):
             raise RuntimeError(f"UDP ASSOCIATE failed {reply!r}")
         udp.settimeout(3)
-        udp.connect(("client", int.from_bytes(reply[-2:], "big")))
-        header = bytes([0, 0, 0, 3, len(host)]) + host.encode() + (8080).to_bytes(2, "big")
+        udp.connect((SOCKS[0], int.from_bytes(reply[-2:], "big")))
+        try:
+            addr = bytes([1]) + ipaddress.IPv4Address(host).packed
+        except ValueError:
+            addr = bytes([3, len(host)]) + host.encode()
+        header = bytes(3) + addr + (8080).to_bytes(2, "big")
         for size in (32, 1150):
             nonce = secrets.token_bytes(size)
             udp.send(header + nonce)
@@ -48,6 +57,16 @@ def udp_request(host):
             elif first != peer:
                 raise RuntimeError("UDP exit changed")
         return peer
+
+
+if sys.argv[1:] == ["parallel"]:
+    domains = ["ai.test"] * 3 + ["web.test"] * 7
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        routes = list(pool.map(request, domains))
+    if routes != ["isp"] * 3 + ["nl"] * 7:
+        sys.exit(f"unexpected concurrent routes: {routes}")
+    print("10 concurrent requests: 3 ISP, 7 NL")
+    sys.exit(0)
 
 
 for case in sys.argv[1:]:

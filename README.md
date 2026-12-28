@@ -1,4 +1,8 @@
-# cu3rd vpn
+# MyVpn
+
+Каскад VLESS Reverse, Mihomo, DNS и SOCKS5. [Стенд и развёртывание](docs/myvpn.md) · [Подробности тестов](docs/development.md).
+
+## Исходный проект cu3rd/vpn
 
 Панель подписок и агент узла для VPN, который ходит через видеоконференции.
 Транспорты — `olcrtc` поверх конференции Kontur Talk (`centraluniversity.ktalk.ru`),

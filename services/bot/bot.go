@@ -74,6 +74,9 @@ func (r *runner) run(ctx context.Context) error {
 		return ErrAlreadyRunning
 	}
 	defer running.Store(false)
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go r.watchExits(watchCtx)
 	r.supervise(ctx)
 	return nil
 }
