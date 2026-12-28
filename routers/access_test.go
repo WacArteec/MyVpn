@@ -226,6 +226,56 @@ func TestMiddlewareFailsClosedWhenForgejoIsDown(t *testing.T) {
 	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
 }
 
+// TestMiddlewareRefusesEveryPanelSectionOutsideTeams walks the sections a
+// signed-in visitor actually opens: one refusal only proves the section it was
+// tested on, so the answer is checked on each of them.
+func TestMiddlewareRefusesEveryPanelSectionOutsideTeams(t *testing.T) {
+	f := newAuthFixture(t)
+	setAccess(t, f, string(access.ModeRestricted), "cu3rd/vpn-users")
+	stranger := newAccount(t, f, "stranger", user.RoleUser)
+	f.dir.add("cu3rd", "vpn-users", "member")
+	member := newAccount(t, f, "member", user.RoleUser)
+
+	for _, target := range []string{"/", "/devices", "/traffic", "/account"} {
+		denied := f.do(http.MethodGet, target, nil, sessionFor(t, f, stranger), "")
+		require.Equal(t, http.StatusForbidden, denied.Code, target+" "+denied.Body.String())
+		// Отказ — это страница, а не редирект на логин: сессия жива, прав нет.
+		assert.Empty(t, denied.Header().Get("Location"), target+" отказ не должен редиректить")
+		assert.Contains(t, denied.Body.String(), access.DeniedText, target)
+
+		allowed := f.do(http.MethodGet, target, nil, sessionFor(t, f, member), "")
+		require.Equal(t, http.StatusOK, allowed.Code, target+" "+allowed.Body.String())
+	}
+}
+
+// TestMiddlewareLetsSessionsInOpenModeWithoutForgejo pins the cost of the
+// default mode: a request reads the stored setting and nothing else, so the
+// panel keeps working while Forgejo is unreachable.
+func TestMiddlewareLetsSessionsInOpenModeWithoutForgejo(t *testing.T) {
+	f := newAuthFixture(t)
+	setAccess(t, f, string(access.ModeOpen), "")
+	stranger := newAccount(t, f, "stranger", user.RoleUser)
+
+	for _, target := range []string{"/devices", "/traffic", "/account"} {
+		rec := f.do(http.MethodGet, target, nil, sessionFor(t, f, stranger), "")
+		require.Equal(t, http.StatusOK, rec.Code, target+" "+rec.Body.String())
+	}
+	assert.Equal(t, 0, f.dir.calls, "в открытом режиме панель не ходит в Forgejo")
+}
+
+// TestAnonymousGoesToLoginInRestrictedMode keeps the anonymous path as it was:
+// the gate judges a known account, an anonymous caller is sent to the login
+// page before it is judged at all.
+func TestAnonymousGoesToLoginInRestrictedMode(t *testing.T) {
+	f := newAuthFixture(t)
+	setAccess(t, f, string(access.ModeRestricted), "cu3rd/vpn-users")
+
+	rec := f.do(http.MethodGet, "/devices", nil, nil, "")
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	location := rec.Header().Get("Location")
+	assert.True(t, strings.HasPrefix(location, "/auth/login?next="), location)
+}
+
 // feedFixture builds one subscription of a plain account, so restricted mode
 // actually applies to its owner.
 func feedFixture(t *testing.T) (*authFixture, *subscription.Subscription) {
