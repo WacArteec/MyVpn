@@ -1,0 +1,34 @@
+{
+  "inbounds": [
+    {
+      "protocol": "socks",
+      "port": 1080,
+      "settings": {
+        "auth": "noauth"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct",
+      "settings": {
+        "firewall": [
+          {
+            "action": "allow",
+            "ip": [
+              "172.30.251.10/32"
+            ]
+          },
+          {
+            "action": "block",
+            "ip": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

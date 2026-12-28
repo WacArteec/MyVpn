@@ -153,3 +153,21 @@ detect:
 xray-config-check:
 	@test -n "$(XRAY_BIN)" || (echo "Set XRAY_BIN=/path/to/xray"; exit 1)
 	XRAY_BIN="$(XRAY_BIN)" $(GO) test ./services/protocol/vless/ -run TestConfigsAcceptedByXray -count=1
+
+LAB := docker compose -f deploy/local/compose.yaml
+
+.PHONY: dev down logs test-e2e test-docker
+dev:
+	$(LAB) up -d --force-recreate
+
+down:
+	$(LAB) down
+
+logs:
+	$(LAB) logs -f
+
+test-e2e:
+	sh tests/e2e/cascade.sh
+
+test-docker:
+	docker run --rm -v "$(CURDIR):/src:ro" -w /src -v myvpn-mod:/go/pkg/mod -v myvpn-cache:/root/.cache/go golang:1.26-alpine go test ./...

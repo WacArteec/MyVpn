@@ -1,0 +1,40 @@
+{
+  "inbounds": [
+    {
+      "protocol": "vless",
+      "port": 8443,
+      "tag": "entry",
+      "settings": {
+        "clients": [
+          {
+            "id": "143beaf8-4df5-4c48-b3d4-8eb2f4d369bc"
+          },
+          {
+            "id": "f7bc289d-130a-4709-8499-abd938161a4a",
+            "reverse": {
+              "tag": "to-nl"
+            }
+          }
+        ],
+        "decryption": "none"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "blackhole",
+      "tag": "block"
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": [
+          "entry"
+        ],
+        "outboundTag": "to-nl"
+      }
+    ]
+  }
+}

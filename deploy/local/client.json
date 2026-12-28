@@ -1,0 +1,22 @@
+{
+  "inbounds": [
+    {
+      "protocol": "socks",
+      "port": 1080,
+      "settings": {
+        "auth": "noauth"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "address": "ru",
+        "port": 8443,
+        "id": "143beaf8-4df5-4c48-b3d4-8eb2f4d369bc",
+        "encryption": "none"
+      }
+    }
+  ]
+}

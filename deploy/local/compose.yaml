@@ -1,0 +1,44 @@
+name: myvpn-lab
+x-engine: &engine
+  image: ghcr.io/xtls/xray-core:26.12.22
+  command: ["run", "-c", "/lab.json"]
+  read_only: true
+  cap_drop: [ALL]
+services:
+  client:
+    <<: *engine
+    volumes: ["./client.json:/lab.json:ro"]
+    networks: [access]
+  ru:
+    <<: *engine
+    volumes: ["./ru.json:/lab.json:ro"]
+    networks: [access, transit]
+  nl:
+    <<: *engine
+    volumes: ["./nl.json:/lab.json:ro"]
+    networks: [transit, exit]
+  isp:
+    <<: *engine
+    volumes: ["./isp.json:/lab.json:ro"]
+    networks: [exit]
+  target:
+    image: python:3.13-alpine
+    command: ["python", "/target.py"]
+    volumes: ["./target.py:/target.py:ro"]
+    networks:
+      exit:
+        ipv4_address: 172.30.251.10
+        aliases: [ai.test, web.test]
+  probe:
+    image: python:3.13-alpine
+    profiles: [test]
+    networks: [access]
+    volumes: ["../../tests/e2e/probe.py:/probe.py:ro"]
+    entrypoint: ["python", "/probe.py"]
+networks:
+  access: {internal: true}
+  transit: {internal: true}
+  exit:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.251.0/24}]

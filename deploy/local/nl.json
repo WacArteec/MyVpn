@@ -1,0 +1,71 @@
+{
+  "outbounds": [
+    {
+      "protocol": "blackhole",
+      "tag": "block"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "address": "ru",
+        "port": 8443,
+        "id": "f7bc289d-130a-4709-8499-abd938161a4a",
+        "encryption": "none",
+        "reverse": {
+          "tag": "from-ru"
+        }
+      },
+      "tag": "link"
+    },
+    {
+      "protocol": "freedom",
+      "tag": "direct",
+      "settings": {
+        "firewall": [
+          {
+            "action": "allow",
+            "ip": [
+              "172.30.251.10/32"
+            ]
+          },
+          {
+            "action": "block",
+            "ip": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "protocol": "socks",
+      "tag": "isp",
+      "settings": {
+        "address": "isp",
+        "port": 1080
+      }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": [
+          "from-ru"
+        ],
+        "domain": [
+          "full:ai.test"
+        ],
+        "outboundTag": "isp"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "from-ru"
+        ],
+        "outboundTag": "direct"
+      }
+    ]
+  }
+}
