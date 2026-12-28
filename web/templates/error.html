@@ -6,6 +6,7 @@
       <span class="badge plain">{{.Title}}</span>
     </div>
     <p class="dim">{{.Message}}</p>
+    {{if .RequestID}}<p class="faint small mono">{{.RequestID}}</p>{{end}}
     <div class="btn-row">
       <a class="btn" href="/">На главную</a>
       {{if not .User}}<a class="btn primary" href="/auth/login">Войти</a>{{end}}

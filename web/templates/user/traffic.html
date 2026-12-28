@@ -1,6 +1,26 @@
 {{define "content"}}
-<section class="page-head"><div><h1>Трафик</h1><p class="sub">Почасовой расход по вашим устройствам</p></div></section>
-<section class="grid cols-2"><div class="stat"><span class="stat-label">Отправлено</span><strong class="stat-value">{{bytes .TotalUp}}</strong></div><div class="stat"><span class="stat-label">Получено</span><strong class="stat-value">{{bytes .TotalDown}}</strong></div></section>
-<section class="card"><div class="card-head"><h2>Период</h2></div><div class="card-body"><nav class="tabs" aria-label="Период трафика"><a href="/traffic?range=24h" class="{{if eq .Range "24h"}}active{{end}}">24 часа</a><a href="/traffic?range=7d" class="{{if eq .Range "7d"}}active{{end}}">7 дней</a><a href="/traffic?range=30d" class="{{if eq .Range "30d"}}active{{end}}">30 дней</a></nav></div></section>
-{{range .Devices}}<section class="card"><div class="card-head"><h2><a href="/devices/{{.View.Sub.ID}}">{{.View.Sub.Label}}</a></h2><span class="badge plain">{{bytes .Total}}</span></div><div class="card-body stack"><p class="dim">{{.View.EndpointName}} · {{.View.Protocol}} · ↑ {{bytes .Up}} · ↓ {{bytes .Down}}</p>{{if .Hours}}<div class="hour-chart" role="img" aria-label="Почасовой трафик устройства"><ol>{{range .Hours}}<li title="{{date .HourUnix}}: ↑ {{bytes .Up}}, ↓ {{bytes .Down}}"><span class="hour-bar" style="--bar: {{.Percent}}%"></span></li>{{end}}</ol></div><div class="row between small dim"><span>Старые часы слева</span><span>Текущий период</span></div>{{else}}<p class="dim">За период трафика не было.</p>{{end}}</div></section>{{else}}<section class="card"><div class="card-body"><p class="dim">Устройств пока нет.</p></div></section>{{end}}
+<section class="page-head">
+  <div><h1>Трафик</h1></div>
+  <nav class="tabs" aria-label="Период">
+    {{range .Ranges}}<a href="/traffic?range={{.Key}}" class="{{if eq .Key $.Range}}active{{end}}">{{.Label}}</a>{{end}}
+  </nav>
+</section>
+
+<section class="grid cols-2" aria-label="Расход по аккаунту">
+  <div class="stat"><span class="stat-label">Отправлено</span><strong class="stat-value">{{bytes .TotalUp}}</strong></div>
+  <div class="stat"><span class="stat-label">Получено</span><strong class="stat-value">{{bytes .TotalDown}}</strong></div>
+</section>
+
+<section class="card" aria-label="Расход по времени">
+  {{if .HasData}}
+  <div class="card-body stack">
+    <div class="hour-chart" role="img" aria-label="Расход по аккаунту">
+      <ol style="--cols: {{len .Bars}}">{{range .Bars}}<li title="{{.Label}}: ↑ {{bytes .Up}}, ↓ {{bytes .Down}}"><span class="hour-bar" style="--bar: {{.Percent}}%"></span></li>{{end}}</ol>
+    </div>
+    <div class="row between small faint"><span>{{.FirstLabel}}</span><span>{{.LastLabel}}</span></div>
+  </div>
+  {{else}}
+  <div class="card-body"><p class="dim">Данных за период нет.</p></div>
+  {{end}}
+</section>
 {{end}}

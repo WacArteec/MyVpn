@@ -1,54 +1,37 @@
 {{define "content"}}
 <section class="page-head">
-  <div><h1>Подписка и устройства</h1><p class="sub">Одна ссылка на аккаунт; устройства определяются по User-Agent при каждом запросе</p></div>
-</section>
-
-<section class="card">
-  <div class="card-head"><h2>Ссылка подписки</h2>{{if .View.Online}}<span class="badge on">активна</span>{{else}}<span class="badge off">нет запросов</span>{{end}}</div>
-  <div class="card-body stack">
-    <div class="field">
-      <label for="sub-link">Ссылка</label>
-      <div class="copy-wrap">
-        <div class="input mono uri-box" id="sub-link" role="textbox" aria-readonly="true">{{.SubURL}}</div>
-        <button class="btn sm" type="button" data-copy="#sub-link">Скопировать</button>
-      </div>
-    </div>
-    {{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код подписки">{{end}}
-    <p class="dim small">Трафик учитывается по аккаунту: движки считают байты по ключу подписки, не по устройству. Здесь видно, кто и когда забирал список серверов.</p>
-    <div class="btn-row">
-      {{if .View.Sub.Enabled}}
-      <form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="off"><button class="btn" type="submit">Выключить подписку</button></form>
-      {{else if eq .View.Sub.RevokedUnix 0}}
-      <form method="post" action="/devices/{{.View.Sub.ID}}/toggle"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="enabled" value="on"><button class="btn" type="submit">Включить подписку</button></form>
-      {{end}}
-      <form method="post" action="/devices/rotate" data-confirm="Перевыпустить ссылку? Старая сразу перестанет работать, список устройств обнулится.">
-        <input type="hidden" name="csrf" value="{{.CSRF}}">
-        <button class="btn danger" type="submit">Отозвать и перевыпустить</button>
-      </form>
-    </div>
+  <div><h1>Устройства</h1></div>
+  <div class="row">
+    <span class="badge plain">{{len .Devices}} устройств</span>
+    {{if not .SubRevoked}}
+    <form method="post" action="/devices/rotate" data-confirm="Перевыпустить ссылку? Старая перестанет работать, список устройств обнулится.">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button class="btn danger" type="submit">Перевыпустить ссылку</button>
+    </form>
+    {{end}}
   </div>
 </section>
 
-<section class="card">
-  <div class="card-head"><h2>Устройства</h2><span class="badge plain">{{len .View.Devices}}</span></div>
-  {{if .View.Devices}}
+<section class="card" aria-label="Устройства">
+  {{if .Devices}}
   <div class="card-body tight">
     <table class="table">
-      <thead><tr><th>Клиент</th><th>User-Agent</th><th>IP</th><th>Первый раз</th><th>Последний раз</th><th>Запросов</th></tr></thead>
-      <tbody>{{range .View.Devices}}
+      <thead><tr><th>Устройство</th><th>User-Agent</th><th>IP</th><th>Первое обращение</th><th>Последнее обращение</th><th>Запросов</th></tr></thead>
+      <tbody>{{range .Devices}}
         <tr>
-          <td data-label="Клиент"><strong>{{.Label}}</strong><div class="faint small">отпечаток {{.UAHash}}</div></td>
-          <td data-label="User-Agent" class="mono small">{{default .UAText "—"}}</td>
-          <td data-label="IP" class="mono small">{{default .LastIP "—"}}</td>
-          <td data-label="Первый раз">{{if .FirstSeenUnix}}{{date .FirstSeenUnix}}{{else}}—{{end}}</td>
-          <td data-label="Последний раз">{{if .LastSeenUnix}}{{ago .LastSeenUnix}}{{else}}—{{end}}</td>
-          <td data-label="Запросов">{{.Requests}}</td>
+          <td data-label="Устройство"><strong>{{.Name}}</strong></td>
+          <td data-label="User-Agent" class="mono small">{{default .Device.UAText "—"}}</td>
+          <td data-label="IP" class="mono small">{{default .Device.LastIP "—"}}</td>
+          <td data-label="Первое обращение">{{if .Device.FirstSeenUnix}}{{date .Device.FirstSeenUnix}}{{else}}—{{end}}</td>
+          <td data-label="Последнее обращение">{{if .Device.LastSeenUnix}}{{ago .Device.LastSeenUnix}}{{else}}—{{end}}</td>
+          <td data-label="Запросов" class="num">{{.Device.Requests}}</td>
         </tr>
       {{end}}</tbody>
     </table>
   </div>
+  <div class="card-foot row between"><span>Трафик по аккаунту · 24 ч</span><span class="mono">{{if .TrafficKnown}}{{bytes .Traffic24}}{{else}}—{{end}}</span></div>
   {{else}}
-  <div class="card-body"><div class="empty"><p class="empty-title">Устройств пока нет</p><p class="empty-hint">Откройте ссылку в VPN-клиенте — первый запрос создаст запись устройства.</p></div></div>
+  <div class="card-body"><p class="dim">Устройств пока нет: откройте ссылку подписки в клиенте.</p></div>
   {{end}}
 </section>
 {{end}}

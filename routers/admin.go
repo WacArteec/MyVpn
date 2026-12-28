@@ -85,6 +85,9 @@ type adminDashboardData struct {
 	Protocols   []adminProtocolRow
 	Nodes       []adminNodeRow
 	Hours       []adminHourRow
+	// Labels of the first and the last column of the hourly chart.
+	FirstHourLabel string
+	LastHourLabel  string
 }
 
 // adminHourRow is one hour of the panel-wide traffic chart.
@@ -96,18 +99,20 @@ type adminHourRow struct {
 	Percent  int64 `xorm:"-"`
 }
 
-// adminNodeRow is the traffic split per node.
+// adminNodeRow is one node with the state of the engines it serves. Traffic
+// has no node dimension: an account key works on every endpoint at once, so
+// the hourly roll-up cannot be split per node.
 type adminNodeRow struct {
-	Name  string
-	Up    int64
-	Down  int64
-	Total int64
+	Name      string
+	Status    string
+	Endpoints int
+	Running   int
+	LastSeen  int64
 }
 
+// adminSessionRow is one recent session as the dashboard lists it.
 type adminSessionRow struct {
 	User     string
-	Device   string
-	Protocol string
 	Started  int64
 	Duration int64
 	Traffic  int64
@@ -115,11 +120,12 @@ type adminSessionRow struct {
 	Remote   string
 }
 
+// adminProtocolRow counts the endpoints of one protocol: their traffic is the
+// traffic of the whole account, not of the protocol.
 type adminProtocolRow struct {
-	Name  string
-	Up    int64
-	Down  int64
-	Total int64
+	Name      string
+	Endpoints int
+	Enabled   int
 }
 
 func (h *Handlers) adminDashboard(w http.ResponseWriter, r *http.Request) {
@@ -161,12 +167,12 @@ func (h *Handlers) adminDashboard(w http.ResponseWriter, r *http.Request) {
 		h.adminError(w, r, err)
 		return
 	}
-	protocols, err := h.adminProtocolRows(ctx, from)
+	protocols, err := h.adminProtocolRows(ctx)
 	if err != nil {
 		h.adminError(w, r, err)
 		return
 	}
-	nodes, err := h.adminNodeRows(ctx, from)
+	nodes, err := h.adminNodeRows(ctx)
 	if err != nil {
 		h.adminError(w, r, err)
 		return
@@ -181,34 +187,40 @@ func (h *Handlers) adminDashboard(w http.ResponseWriter, r *http.Request) {
 		TrafficUp: up, TrafficDown: down, Sessions: rows, Protocols: protocols,
 		Nodes: nodes, Hours: hours,
 	}
+	if len(hours) > 0 {
+		data.FirstHourLabel = adminHourLabel(hours[0].HourUnix)
+		data.LastHourLabel = adminHourLabel(hours[len(hours)-1].HourUnix)
+	}
 	h.render(w, r, "admin/dashboard.html", data)
 }
 
-// adminNodeRows splits the traffic of the window per node.
-func (h *Handlers) adminNodeRows(ctx context.Context, from int64) ([]adminNodeRow, error) {
+// adminNodeRows lists the nodes with the engines they serve. It reads the
+// endpoints table, which is where a node reports the state of each engine.
+func (h *Handlers) adminNodeRows(ctx context.Context) ([]adminNodeRow, error) {
 	nodes, err := node.List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list nodes for traffic: %w", err)
+		return nil, fmt.Errorf("list nodes: %w", err)
 	}
 	rows := make([]adminNodeRow, 0, len(nodes))
+	index := make(map[int64]int, len(nodes))
 	for _, n := range nodes {
-		row := adminNodeRow{Name: n.Name}
-		items, err := endpoint.ListByNode(ctx, n.ID)
-		if err != nil {
-			return nil, fmt.Errorf("list endpoints of node %d: %w", n.ID, err)
-		}
-		for _, ep := range items {
-			up, down, err := usage.TotalByEndpoint(ctx, ep.ID, from)
-			if err != nil {
-				return nil, fmt.Errorf("sum endpoint %d traffic: %w", ep.ID, err)
-			}
-			row.Up += up
-			row.Down += down
-		}
-		row.Total = row.Up + row.Down
-		rows = append(rows, row)
+		index[n.ID] = len(rows)
+		rows = append(rows, adminNodeRow{Name: n.Name, Status: n.Status, LastSeen: n.LastSeenUnix})
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Total > rows[j].Total })
+	endpoints, err := endpoint.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list endpoints: %w", err)
+	}
+	for _, ep := range endpoints {
+		at, ok := index[ep.NodeID]
+		if !ok {
+			continue
+		}
+		rows[at].Endpoints++
+		if ep.State == "running" {
+			rows[at].Running++
+		}
+	}
 	return rows, nil
 }
 
@@ -258,7 +270,7 @@ func (h *Handlers) adminSessionRows(ctx context.Context, sessions []*usage.Sessi
 			return nil, fmt.Errorf("load user %d: %w", sub.UserID, err)
 		}
 		rows = append(rows, adminSessionRow{
-			User: u.Display(), Device: sub.DeviceName(), Protocol: "—",
+			User:    u.Display(),
 			Started: session.StartedUnix, Duration: maxInt64(0, session.LastUnix-session.StartedUnix),
 			Traffic: session.Up + session.Down, LastSeen: session.LastUnix, Remote: session.Remote,
 		})
@@ -266,40 +278,33 @@ func (h *Handlers) adminSessionRows(ctx context.Context, sessions []*usage.Sessi
 	return rows, nil
 }
 
-func (h *Handlers) adminProtocolRows(ctx context.Context, from int64) ([]adminProtocolRow, error) {
+// adminProtocolRows counts the endpoints of every protocol that has at least
+// one. Per-protocol traffic does not exist: the same account key is served by
+// every endpoint, so the roll-up has no protocol dimension.
+func (h *Handlers) adminProtocolRows(ctx context.Context) ([]adminProtocolRow, error) {
 	endpoints, err := endpoint.List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list endpoints for traffic: %w", err)
+		return nil, fmt.Errorf("list endpoints: %w", err)
 	}
 	byProtocol := make(map[string]*adminProtocolRow, len(endpoints))
-	var up, down int64
+	order := make([]string, 0, len(endpoints))
 	for _, ep := range endpoints {
-		endpointUp, endpointDown, err := usage.TotalByEndpoint(ctx, ep.ID, from)
-		if err != nil {
-			return nil, fmt.Errorf("sum endpoint %d traffic: %w", ep.ID, err)
-		}
-		if endpointUp < 0 || endpointDown < 0 {
-			return nil, fmt.Errorf("endpoint %d has negative traffic totals", ep.ID)
-		}
-		up += endpointUp
-		down += endpointDown
 		row := byProtocol[ep.Protocol]
 		if row == nil {
 			row = &adminProtocolRow{Name: ep.Protocol}
 			byProtocol[ep.Protocol] = row
+			order = append(order, ep.Protocol)
 		}
-		row.Up += endpointUp
-		row.Down += endpointDown
-		row.Total += endpointUp + endpointDown
+		row.Endpoints++
+		if ep.Enabled {
+			row.Enabled++
+		}
 	}
-	if up < 0 || down < 0 {
-		return nil, fmt.Errorf("usage totals cannot be negative")
+	sort.Strings(order)
+	rows := make([]adminProtocolRow, 0, len(order))
+	for _, name := range order {
+		rows = append(rows, *byProtocol[name])
 	}
-	rows := make([]adminProtocolRow, 0, len(byProtocol))
-	for _, row := range byProtocol {
-		rows = append(rows, *row)
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Total > rows[j].Total })
 	return rows, nil
 }
 
@@ -1355,7 +1360,7 @@ func (h *Handlers) adminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, adminSubscriptionRow{View: view, Owner: u})
 	}
-	data := adminSubscriptionsData{Base: h.adminBase(w, r, "Устройства"), Items: items, Page: page, PageLinks: pageLinks(total, adminPageSize)}
+	data := adminSubscriptionsData{Base: h.adminBase(w, r, "Подписки"), Items: items, Page: page, PageLinks: pageLinks(total, adminPageSize)}
 	h.render(w, r, "admin/subscriptions.html", data)
 }
 
@@ -1584,7 +1589,7 @@ func (h *Handlers) adminBase(w http.ResponseWriter, r *http.Request, section str
 
 // adminError hides the details from the operator but keeps them in the log.
 func (h *Handlers) adminError(w http.ResponseWriter, r *http.Request, err error) {
-	slog.ErrorContext(r.Context(), "admin request", "path", r.URL.Path, "error", err)
+	slog.ErrorContext(r.Context(), "admin request", "path", r.URL.Path, "error", err, "request_id", requestID(r))
 	h.fail(w, r, http.StatusInternalServerError, "Не удалось загрузить раздел")
 }
 
@@ -1644,6 +1649,11 @@ func firstProtocol() string {
 		}
 	}
 	return kinds[0]
+}
+
+// adminHourLabel is the axis label of one hour column.
+func adminHourLabel(hour int64) string {
+	return time.Unix(hour, 0).Format("15:04")
 }
 
 func maxInt64(a, b int64) int64 {

@@ -16,14 +16,19 @@ import (
 
 // Base is the part of the page data every template sees.
 type Base struct {
-	Title   string
-	Nav     string
-	CSRF    string
-	Flash   string
-	Error   string
+	Title string
+	Nav   string
+	CSRF  string
+	Flash string
+	Error string
+	// Notice carries a neutral message, such as "данные обновляются": the
+	// page rendered, only part of it is late.
+	Notice  string
 	User    *user.User
 	AppURL  string
 	Version string
+	// RequestID is the router identifier of the request behind the page.
+	RequestID string
 }
 
 // Renderer parses a page together with the layout on every render. The

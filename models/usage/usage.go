@@ -71,12 +71,9 @@ func Hours(ctx context.Context, subscriptionID, fromUnix int64) ([]*Hour, error)
 
 // TotalByUser sums the traffic of every subscription of a user from fromUnix on.
 func TotalByUser(ctx context.Context, userID, fromUnix int64) (up, down int64, err error) {
-	ids := make([]int64, 0, 8)
-	if err := db.GetEngine(ctx).Table("subscriptions").Where("user_id = ?", userID).Cols("id").Find(&ids); err != nil {
+	ids, err := subscriptionIDs(ctx, userID)
+	if err != nil || len(ids) == 0 {
 		return 0, 0, err
-	}
-	if len(ids) == 0 {
-		return 0, 0, nil
 	}
 	engine := db.GetEngine(ctx)
 	up, err = engine.In("subscription_id", ids).Where("hour_unix >= ?", fromUnix).SumInt(new(Hour), "up")
@@ -87,22 +84,30 @@ func TotalByUser(ctx context.Context, userID, fromUnix int64) (up, down int64, e
 	return up, down, err
 }
 
-// TotalByEndpoint sums the traffic of every credential of an endpoint.
-func TotalByEndpoint(ctx context.Context, endpointID, fromUnix int64) (up, down int64, err error) {
-	ids := make([]int64, 0, 8)
-	if err := db.GetEngine(ctx).Table("subscriptions").Where("endpoint_id = ?", endpointID).Cols("id").Find(&ids); err != nil {
-		return 0, 0, err
+// HoursByUser returns the hourly buckets of every subscription of a user from
+// fromUnix on, oldest first.
+func HoursByUser(ctx context.Context, userID, fromUnix int64) ([]*Hour, error) {
+	ids, err := subscriptionIDs(ctx, userID)
+	if err != nil || len(ids) == 0 {
+		return []*Hour{}, err
 	}
-	if len(ids) == 0 {
-		return 0, 0, nil
-	}
-	engine := db.GetEngine(ctx)
-	up, err = engine.In("subscription_id", ids).Where("hour_unix >= ?", fromUnix).SumInt(new(Hour), "up")
+	items := make([]*Hour, 0, 24)
+	err = db.GetEngine(ctx).In("subscription_id", ids).Where("hour_unix >= ?", fromUnix).
+		OrderBy("hour_unix").Find(&items)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	down, err = engine.In("subscription_id", ids).Where("hour_unix >= ?", fromUnix).SumInt(new(Hour), "down")
-	return up, down, err
+	return items, nil
+}
+
+// subscriptionIDs lists the subscription rows of an account. Traffic is booked
+// per subscription, and one account has exactly one.
+func subscriptionIDs(ctx context.Context, userID int64) ([]int64, error) {
+	ids := make([]int64, 0, 1)
+	if err := db.GetEngine(ctx).Table("subscriptions").Where("user_id = ?", userID).Cols("id").Find(&ids); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // TouchSession extends the last session of a subscription or opens a new one.

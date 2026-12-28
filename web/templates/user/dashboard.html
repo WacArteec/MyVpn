@@ -1,57 +1,48 @@
 {{define "content"}}
 <section class="page-head">
-  <div>
-    <h1>Обзор</h1>
-    <p class="sub">Одна подписка на аккаунт: все серверы и оба протокола в одной ссылке</p>
-  </div>
-  <a class="btn primary" href="/devices">Подписка и устройства</a>
+  <div><h1>Обзор</h1></div>
+  {{if .View.Online}}<span class="badge on">подписка активна</span>{{else}}<span class="badge off">нет запросов</span>{{end}}
 </section>
 
-<section class="card" aria-label="Ваша подписка">
-  <div class="card-head">
-    <h2>Ваша подписка</h2>
-    {{if .View.Online}}<span class="badge on">активна</span>{{else}}<span class="badge off">нет запросов</span>{{end}}
-  </div>
-  <div class="card-body">
-    <p class="dim small">Ссылка отдаёт все включённые серверы всех узлов: olcrtc, hysteria2 и vless (Reality). Добавьте её в клиент один раз — новые серверы появятся сами.</p>
+<section class="card" aria-label="Подписка">
+  <div class="card-head"><h2>Подписка</h2></div>
+  <div class="card-body stack">
     <div class="field">
-      <label for="sub-link">Ссылка подписки</label>
+      <label for="sub-link">Ссылка</label>
       <div class="copy-wrap">
         <div class="input mono uri-box" id="sub-link" role="textbox" aria-readonly="true">{{.SubURL}}</div>
         <button class="btn sm" type="button" data-copy="#sub-link">Скопировать</button>
       </div>
     </div>
     {{if .QR}}<img class="qr" src="{{.QR}}" alt="QR-код подписки">{{end}}
-    <div class="btn-row"><a class="btn ghost sm" href="/devices">Устройства ({{.TotalDevices}})</a></div>
   </div>
 </section>
 
 <section class="grid cols-4" aria-label="Сводка">
-  <div class="stat"><span class="stat-label">Устройства</span><strong class="stat-value">{{.TotalDevices}}</strong><span class="stat-hint">всего</span></div>
-  <div class="stat"><span class="stat-label">Активны</span><strong class="stat-value">{{.OnlineDevices}}</strong><span class="stat-hint">тянули подписку за 30 мин</span></div>
-  <div class="stat"><span class="stat-label">Трафик · 24 ч</span><strong class="stat-value">{{bytes .Traffic24}}</strong><span class="stat-hint">по аккаунту</span></div>
-  <div class="stat"><span class="stat-label">Трафик · 30 дн</span><strong class="stat-value">{{bytes .Traffic30}}</strong><span class="stat-hint">по аккаунту</span></div>
+  <div class="stat"><span class="stat-label">Устройства</span><strong class="stat-value">{{.TotalDevices}}</strong></div>
+  <div class="stat"><span class="stat-label">Активны</span><strong class="stat-value">{{.OnlineDevices}}</strong></div>
+  <div class="stat"><span class="stat-label">Трафик · 24 ч</span><strong class="stat-value">{{if .TrafficKnown}}{{bytes .Traffic24}}{{else}}—{{end}}</strong></div>
+  <div class="stat"><span class="stat-label">Трафик · 30 дн</span><strong class="stat-value">{{if .TrafficKnown}}{{bytes .Traffic30}}{{else}}—{{end}}</strong></div>
 </section>
 
-<section class="card">
-  <div class="card-head"><h2>Устройства</h2><a class="btn ghost sm" href="/devices">Все устройства</a></div>
-  {{if .View.Devices}}
+<section class="card" aria-label="Серверы">
+  <div class="card-head"><h2>Серверы</h2></div>
+  {{if .Servers}}
   <div class="card-body tight">
     <table class="table">
-      <thead><tr><th>Клиент</th><th>User-Agent</th><th>Адрес</th><th>Последний запрос</th><th>Запросов</th></tr></thead>
-      <tbody>{{range .View.Devices}}
+      <thead><tr><th>Сервер</th><th>Точек</th><th>Работают</th><th>Связь</th></tr></thead>
+      <tbody>{{range .Servers}}
         <tr>
-          <td data-label="Клиент"><span class="badge plain">{{.Label}}</span></td>
-          <td data-label="User-Agent" class="mono small">{{default .UAText "—"}}</td>
-          <td data-label="Адрес" class="mono small">{{default .LastIP "—"}}</td>
-          <td data-label="Последний запрос">{{if .LastSeenUnix}}{{ago .LastSeenUnix}}{{else}}никогда{{end}}</td>
-          <td data-label="Запросов">{{.Requests}}</td>
+          <td data-label="Сервер">{{.Name}}</td>
+          <td data-label="Точек" class="num">{{.Endpoints}}</td>
+          <td data-label="Работают" class="num">{{.Running}}</td>
+          <td data-label="Связь">{{if .Online}}<span class="badge on">онлайн</span>{{else}}<span class="badge off">офлайн</span>{{end}}</td>
         </tr>
       {{end}}</tbody>
     </table>
   </div>
   {{else}}
-  <div class="card-body"><div class="empty"><p class="empty-title">Устройств пока нет</p><p class="empty-hint">Устройство появится, когда клиент впервые запросит ссылку подписки.</p></div></div>
+  <div class="card-body"><p class="dim">Серверов пока нет.</p></div>
   {{end}}
 </section>
 {{end}}

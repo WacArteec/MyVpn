@@ -48,8 +48,7 @@ func TestTemplatesAreParseable(t *testing.T) {
 	// битый {{ }} в одном файле ломает всю страницу в рантайме.
 	for _, page := range []string{
 		"error.html",
-		"user/dashboard.html", "user/devices.html", "user/device.html",
-		"user/traffic.html", "user/account.html",
+		"user/dashboard.html", "user/devices.html", "user/traffic.html", "user/account.html",
 		"auth/login.html", "auth/logged-out.html",
 		"admin/dashboard.html", "admin/users.html", "admin/invites.html",
 		"admin/nodes.html", "admin/endpoints.html", "admin/subscriptions.html",

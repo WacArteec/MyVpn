@@ -188,8 +188,7 @@ func TestDashboardShowsSubscriptionBlock(t *testing.T) {
 
 	empty := f.do(http.MethodGet, "/", nil, cookies, "")
 	require.Equal(t, http.StatusOK, empty.Code)
-	assert.Contains(t, empty.Body.String(), "Ваша подписка")
-	assert.Contains(t, empty.Body.String(), "Устройств пока нет")
+	assert.Contains(t, empty.Body.String(), "Подписка")
 	assert.Contains(t, empty.Body.String(), "https://vpn.test/s/", "ссылка подписки создаётся при первом открытии")
 
 	owner, _ := newNode(t, f.ctx, "test-node")
@@ -200,12 +199,12 @@ func TestDashboardShowsSubscriptionBlock(t *testing.T) {
 	rec := f.do(http.MethodGet, "/", nil, cookies, "")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := rec.Body.String()
-	assert.Contains(t, body, "Ваша подписка")
+	assert.Contains(t, body, "Подписка")
 	assert.Contains(t, body, `id="sub-link"`)
 	assert.Contains(t, body, `data-copy="#sub-link"`)
 	assert.Contains(t, body, "https://vpn.test/s/"+sub.Token, "на обзоре должен быть реальный URL подписки")
 	assert.Contains(t, body, "data:image/png;base64,", "на обзоре должен быть QR подписки")
-	assert.Contains(t, body, "Устройства (0)")
+	assert.Contains(t, body, "Серверы", "на обзоре должно быть состояние серверов")
 	assert.Contains(t, body, `class="brand-logo"`)
 }
 

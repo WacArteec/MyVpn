@@ -1,9 +1,53 @@
 {{define "content"}}
 {{template "admin_nav" .}}
-<section class="page-head"><div><h1>Обзор панели</h1><p class="sub">Активность пользователей и трафик за&nbsp;24&nbsp;часа</p></div></section>
-<section class="grid cols-4" aria-label="Сводка"><div class="stat"><span class="stat-label">Пользователи</span><strong class="stat-value">{{.Users}}</strong></div><div class="stat"><span class="stat-label">Устройства</span><strong class="stat-value">{{.Devices}}</strong></div><div class="stat"><span class="stat-label">Онлайн</span><strong class="stat-value">{{.Online}}</strong></div><div class="stat"><span class="stat-label">Трафик · 24 ч</span><strong class="stat-value">{{bytes (add .TrafficUp .TrafficDown)}}</strong><span class="stat-hint">↑ {{bytes .TrafficUp}} · ↓ {{bytes .TrafficDown}}</span></div></section>
-<section class="card"><div class="card-head"><h2>Почасовой трафик · 24 часа</h2></div><div class="card-body"><div class="hour-chart" role="img" aria-label="Почасовой трафик панели"><ol>{{range .Hours}}<li title="{{date .HourUnix}}: ↑ {{bytes .Up}}, ↓ {{bytes .Down}}"><span class="hour-bar" style="--bar: {{.Percent}}%"></span></li>{{end}}</ol></div><div class="row between small dim"><span>24&nbsp;часа назад</span><span>Сейчас</span></div></div></section>
-<div class="grid cols-2"><section class="card"><div class="card-head"><h2>По протоколам</h2></div>{{if .Protocols}}<div class="card-body tight"><table class="table"><thead><tr><th>Протокол</th><th>Отправлено</th><th>Получено</th><th>Всего</th></tr></thead><tbody>{{range .Protocols}}<tr><td data-label="Протокол">{{.Name}}</td><td data-label="Отправлено">{{bytes .Up}}</td><td data-label="Получено">{{bytes .Down}}</td><td data-label="Всего">{{bytes .Total}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Нет данных.</p></div>{{end}}</section>
-<section class="card"><div class="card-head"><h2>По узлам</h2></div>{{if .Nodes}}<div class="card-body tight"><table class="table"><thead><tr><th>Узел</th><th>Отправлено</th><th>Получено</th><th>Всего</th></tr></thead><tbody>{{range .Nodes}}<tr><td data-label="Узел">{{.Name}}</td><td data-label="Отправлено">{{bytes .Up}}</td><td data-label="Получено">{{bytes .Down}}</td><td data-label="Всего">{{bytes .Total}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Узлов пока нет.</p></div>{{end}}</section></div>
-<section class="card"><div class="card-head"><h2>Недавние сессии</h2><a class="btn ghost sm" href="/admin/subscriptions">Устройства</a></div>{{if .Sessions}}<div class="card-body tight"><table class="table"><thead><tr><th>Пользователь</th><th>Устройство</th><th>Протокол</th><th>Начало / активность</th><th>Трафик</th><th>Адрес</th></tr></thead><tbody>{{range .Sessions}}<tr><td data-label="Пользователь">{{.User}}</td><td data-label="Устройство">{{.Device}}</td><td data-label="Протокол">{{.Protocol}}</td><td data-label="Сессия">{{date .Started}} · {{ago .LastSeen}}</td><td data-label="Трафик">{{bytes .Traffic}}</td><td data-label="Адрес" class="mono">{{default .Remote "—"}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="card-body"><p class="dim">Недавних сессий нет.</p></div>{{end}}</section>
+<section class="page-head"><div><h1>Обзор</h1></div></section>
+<section class="grid cols-4" aria-label="Сводка">
+  <div class="stat"><span class="stat-label">Пользователи</span><strong class="stat-value">{{.Users}}</strong></div>
+  <div class="stat"><span class="stat-label">Устройства</span><strong class="stat-value">{{.Devices}}</strong></div>
+  <div class="stat"><span class="stat-label">Онлайн</span><strong class="stat-value">{{.Online}}</strong></div>
+  <div class="stat"><span class="stat-label">Трафик · 24 ч</span><strong class="stat-value">{{bytes (add .TrafficUp .TrafficDown)}}</strong></div>
+</section>
+<section class="card" aria-label="Трафик за сутки">
+  <div class="card-head"><h2>Трафик · 24 часа</h2><span class="dim small">↑ {{bytes .TrafficUp}} · ↓ {{bytes .TrafficDown}}</span></div>
+  <div class="card-body stack">
+    <div class="hour-chart" role="img" aria-label="Почасовой трафик панели"><ol>{{range .Hours}}<li title="{{date .HourUnix}}: ↑ {{bytes .Up}}, ↓ {{bytes .Down}}"><span class="hour-bar" style="--bar: {{.Percent}}%"></span></li>{{end}}</ol></div>
+    <div class="row between small faint"><span>{{.FirstHourLabel}}</span><span>{{.LastHourLabel}}</span></div>
+  </div>
+</section>
+<div class="grid cols-2">
+  <section class="card" aria-label="Узлы">
+    <div class="card-head"><h2>Узлы</h2><a class="btn ghost sm" href="/admin/nodes">Управление</a></div>
+    {{if .Nodes}}
+    <div class="card-body tight"><table class="table"><thead><tr><th>Узел</th><th>Состояние</th><th>Точек</th><th>Работают</th><th>Отклик</th></tr></thead><tbody>{{range .Nodes}}<tr>
+      <td data-label="Узел">{{.Name}}</td>
+      <td data-label="Состояние">{{if eq .Status "online"}}<span class="badge on">онлайн</span>{{else if eq .Status "error"}}<span class="badge err">ошибка</span>{{else}}<span class="badge off">офлайн</span>{{end}}</td>
+      <td data-label="Точек" class="num">{{.Endpoints}}</td>
+      <td data-label="Работают" class="num">{{.Running}}</td>
+      <td data-label="Отклик">{{if .LastSeen}}{{ago .LastSeen}}{{else}}никогда{{end}}</td>
+    </tr>{{end}}</tbody></table></div>
+    {{else}}<div class="card-body"><p class="dim">Узлов пока нет.</p></div>{{end}}
+  </section>
+  <section class="card" aria-label="Протоколы">
+    <div class="card-head"><h2>Протоколы</h2><a class="btn ghost sm" href="/admin/endpoints">Точки доступа</a></div>
+    {{if .Protocols}}
+    <div class="card-body tight"><table class="table"><thead><tr><th>Протокол</th><th>Точек</th><th>Включено</th></tr></thead><tbody>{{range .Protocols}}<tr>
+      <td data-label="Протокол">{{.Name}}</td>
+      <td data-label="Точек" class="num">{{.Endpoints}}</td>
+      <td data-label="Включено" class="num">{{.Enabled}}</td>
+    </tr>{{end}}</tbody></table></div>
+    {{else}}<div class="card-body"><p class="dim">Точек доступа пока нет.</p></div>{{end}}
+  </section>
+</div>
+<section class="card" aria-label="Последние сессии">
+  <div class="card-head"><h2>Последние сессии</h2></div>
+  {{if .Sessions}}
+  <div class="card-body tight"><table class="table"><thead><tr><th>Пользователь</th><th>Начало</th><th>Активность</th><th>Трафик</th><th>Адрес</th></tr></thead><tbody>{{range .Sessions}}<tr>
+    <td data-label="Пользователь">{{.User}}</td>
+    <td data-label="Начало">{{date .Started}}</td>
+    <td data-label="Активность">{{ago .LastSeen}}</td>
+    <td data-label="Трафик">{{bytes .Traffic}}</td>
+    <td data-label="Адрес" class="mono">{{default .Remote "—"}}</td>
+  </tr>{{end}}</tbody></table></div>
+  {{else}}<div class="card-body"><p class="dim">Сессий за сутки нет.</p></div>{{end}}
+</section>
 {{end}}

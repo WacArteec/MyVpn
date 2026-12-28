@@ -14,6 +14,7 @@
   <main class="shell" id="main">
     {{if .Flash}}<p class="toast" role="status">{{.Flash}}</p>{{end}}
     {{if .Error}}<p class="toast error" role="alert">{{.Error}}</p>{{end}}
+    {{if .Notice}}<p class="toast notice" role="status">{{.Notice}}</p>{{end}}
     {{template "content" .}}
   </main>
   {{template "footer" .}}

@@ -63,6 +63,7 @@ func RegisterMount(m Mount) { mounts = append(mounts, m) }
 // Router builds the whole HTTP handler.
 func (h *Handlers) Router() http.Handler {
 	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
 	r.Use(securityHeaders)
@@ -119,7 +120,15 @@ func (h *Handlers) base(w http.ResponseWriter, r *http.Request, title, nav strin
 	return web.Base{
 		Title: title, Nav: nav, User: u, CSRF: h.Auth.CSRFToken(u),
 		Flash: takeFlash(w, r), AppURL: setting.AppURL, Version: setting.Version,
+		RequestID: requestID(r),
 	}
+}
+
+// requestID is the identifier the router assigns to one request. It goes into
+// the log line and onto the error page, so an operator can find the exact
+// request behind a complaint.
+func requestID(r *http.Request) string {
+	return middleware.GetReqID(r.Context())
 }
 
 // render writes a full page. It renders into a buffer first so a template

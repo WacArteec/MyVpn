@@ -232,7 +232,9 @@ p { margin: 0; }
 .table .num { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
 .table .actions { text-align: right; white-space: nowrap; }
 
-@media (max-width: 720px) {
+/* Шесть колонок таблицы устройств не влезают в планшет: карточки начинаются
+   с 900px, а не с телефона. */
+@media (max-width: 900px) {
   .table thead { display: none; }
   .table, .table tbody, .table tr, .table td { display: block; width: 100%; }
   .table tr {
@@ -420,7 +422,7 @@ p { margin: 0; }
 .hour-chart { width: 100%; min-width: 0; overflow: hidden; }
 .hour-chart ol {
   display: grid;
-  grid-template-columns: repeat(24, minmax(2px, 1fr));
+  grid-template-columns: repeat(var(--cols, 24), minmax(2px, 1fr));
   align-items: end;
   gap: 3px;
   min-height: 88px;
@@ -446,6 +448,7 @@ button, input, select, textarea { max-width: 100%; }
   font-size: 14px;
 }
 .toast.error { border-color: var(--danger-border); background: var(--danger-bg); color: #fef2f2; }
+.toast.notice { border-color: var(--warn-bg); background: var(--warn-bg); color: #fff8d6; }
 
 .empty {
   padding: 28px 16px;
