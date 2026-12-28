@@ -25,6 +25,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/models/usage"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
+	"git.cu3rd.ru/cu3rd/vpn/services/auth/access"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol"
 	"git.cu3rd.ru/cu3rd/vpn/services/protocol/vless"
 	subsvc "git.cu3rd.ru/cu3rd/vpn/services/subscription"
@@ -1448,6 +1449,14 @@ type adminSettingsData struct {
 	TelegramTokenSet   bool
 	TelegramBotName    string
 	DefaultInviteHours int64
+	// AccessMode is the stored policy: open or restricted.
+	AccessMode string
+	// AccessTeams is the stored list, one "org/team" per line.
+	AccessTeams string
+	// AccessAPIHost and AccessAPIOK describe the Forgejo API for the hint
+	// under the field; they never carry the token.
+	AccessAPIHost string
+	AccessAPIOK   bool
 }
 
 func (h *Handlers) adminSettings(w http.ResponseWriter, r *http.Request) {
@@ -1457,6 +1466,12 @@ func (h *Handlers) adminSettings(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) adminSettingsData(w http.ResponseWriter, r *http.Request) adminSettingsData {
 	ctx := r.Context()
 	token := kv.Get(ctx, kv.KeyTelegramBotToken, "")
+	teams := h.Access.TeamsNow(ctx)
+	lines := make([]string, 0, len(teams))
+	for _, team := range teams {
+		lines = append(lines, team.String())
+	}
+	host, ok := h.Access.APIStatus(ctx)
 	return adminSettingsData{
 		Base:               h.adminBase(w, r, "Настройки"),
 		PanelTitle:         kv.Get(ctx, kv.KeyPanelTitle, "cu3rd vpn"),
@@ -1464,6 +1479,10 @@ func (h *Handlers) adminSettingsData(w http.ResponseWriter, r *http.Request) adm
 		TelegramTokenSet:   token != "",
 		TelegramBotName:    kv.Get(ctx, kv.KeyTelegramBotName, ""),
 		DefaultInviteHours: kv.GetInt(ctx, kv.KeyDefaultInviteHours, 72),
+		AccessMode:         string(h.Access.ModeNow(ctx)),
+		AccessTeams:        strings.Join(lines, "\n"),
+		AccessAPIHost:      host,
+		AccessAPIOK:        ok,
 	}
 }
 
@@ -1494,11 +1513,32 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 		h.adminSettingsFormError(w, r, "Срок приглашения должен быть от 1 до 8760 часов или пустым")
 		return
 	}
+	// Политика проверяется до записи: переключение в restricted с опечаткой в
+	// списке команд закрыло бы панель всем, кроме админов.
+	accessMode := strings.TrimSpace(r.FormValue("access_mode"))
+	if accessMode == "" {
+		accessMode = string(access.ModeOpen)
+	}
+	if !access.ValidMode(accessMode) {
+		h.adminSettingsFormError(w, r, "Режим доступа: допустимы open и restricted")
+		return
+	}
+	teams, err := access.ValidateTeams(r.FormValue("access_teams"))
+	if err != nil {
+		h.adminSettingsFormError(w, r, "Список команд: "+err.Error())
+		return
+	}
 	values := map[string]string{
 		kv.KeyPanelTitle:       panelTitle,
 		kv.KeyTelegramBotName:  botName,
 		kv.KeyRegistrationOpen: strconv.FormatBool(r.FormValue("registration_open") == "on"),
+		kv.KeyAccessMode:       accessMode,
 	}
+	storedTeams := make([]string, 0, len(teams))
+	for _, team := range teams {
+		storedTeams = append(storedTeams, team.String())
+	}
+	values[kv.KeyAccessTeams] = strings.Join(storedTeams, "\n")
 	if maxSubs := strings.TrimSpace(r.FormValue("max_subscriptions_per_user")); maxSubs != "" {
 		// The setting belonged to the per-device model; delete it so the old
 		// value does not linger and confuse the next operator.
@@ -1524,7 +1564,8 @@ func (h *Handlers) adminSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h.audit(r.Context(), r, adminActionSettings, "settings", "runtime settings updated")
+	auditDetails := fmt.Sprintf("runtime settings updated; access_mode=%s access_teams=%d", accessMode, len(teams))
+	h.audit(r.Context(), r, adminActionSettings, "settings", auditDetails)
 	redirectTo(w, r, "/admin/settings", "Настройки сохранены")
 }
 
@@ -1535,6 +1576,12 @@ func (h *Handlers) adminSettingsFormError(w http.ResponseWriter, r *http.Request
 	data.TelegramBotName = strings.TrimSpace(r.FormValue("telegram_bot_name"))
 	data.DefaultInviteHours = parseDisplaySettingInt(r.FormValue("default_invite_hours"), data.DefaultInviteHours)
 	data.RegistrationOpen = r.FormValue("registration_open") == "on"
+	// Показать то, что оператор ввёл, а не сохранённое: иначе ошибка в списке
+	// команд откатывала бы поле к старому значению.
+	if mode := strings.TrimSpace(r.FormValue("access_mode")); access.ValidMode(mode) {
+		data.AccessMode = mode
+	}
+	data.AccessTeams = strings.TrimSpace(r.FormValue("access_teams"))
 	h.render(w, r, "admin/settings.html", data)
 }
 

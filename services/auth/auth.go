@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/invite"
 	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/crypto"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
@@ -28,6 +29,10 @@ const (
 	sessionTTL    = 30 * 24 * time.Hour
 	flowTTL       = 10 * time.Minute
 )
+
+// InviteCookie carries an invitation across the identity provider round trip.
+// It lives here because the signer that protects it lives here too.
+const InviteCookie = "vpn_invite"
 
 // Claims is the part of the userinfo response the panel uses.
 type Claims struct {
@@ -74,6 +79,29 @@ func NewManager(keyring *crypto.Keyring, signer *crypto.Signer) *Manager {
 // Signer is the keyed hash the panel uses for its own short-lived values; the
 // invite flow needs it to carry an invitation across the provider round trip.
 func (m *Manager) Signer() *crypto.Signer { return m.signer }
+
+// PendingInvite returns the live invitation carried by the request cookie, or
+// nil. It only proves the invitation exists and is not burned; whether it is
+// addressed to this account is the caller's check (inv.Email may be empty).
+func (m *Manager) PendingInvite(ctx context.Context, r *http.Request) *invite.Invite {
+	cookie, err := r.Cookie(InviteCookie)
+	if err != nil {
+		return nil
+	}
+	payload, err := m.signer.Verify(cookie.Value)
+	if err != nil {
+		return nil
+	}
+	token, ok := strings.CutPrefix(payload, "invite|")
+	if !ok {
+		return nil
+	}
+	inv, err := invite.GetLive(ctx, crypto.HashToken(token))
+	if err != nil {
+		return nil
+	}
+	return inv
+}
 
 // ErrFlow reports a login round trip that cannot be trusted: a missing or
 // mismatched state, an expired flow cookie, a rejected code.

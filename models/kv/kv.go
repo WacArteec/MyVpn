@@ -32,6 +32,11 @@ const (
 	KeyTelegramWelcome    = "telegram_welcome"
 	KeyMaxSubsPerUser     = "max_subscriptions_per_user"
 	KeyDefaultInviteHours = "default_invite_hours"
+	// KeyAccessMode is the panel access policy: "open" or "restricted".
+	KeyAccessMode = "access_mode"
+	// KeyAccessTeams lists the Forgejo teams allowed in restricted mode as
+	// "org/team", comma or newline separated.
+	KeyAccessTeams = "access_teams"
 )
 
 // Get returns the stored value or def when the key is absent.

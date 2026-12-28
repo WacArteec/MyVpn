@@ -18,6 +18,7 @@ import (
 	"git.cu3rd.ru/cu3rd/vpn/modules/ratelimit"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
 	"git.cu3rd.ru/cu3rd/vpn/services/auth"
+	"git.cu3rd.ru/cu3rd/vpn/services/auth/access"
 	"git.cu3rd.ru/cu3rd/vpn/services/subscription"
 	"git.cu3rd.ru/cu3rd/vpn/web"
 
@@ -39,14 +40,30 @@ type Handlers struct {
 	Subs    *subscription.Service
 	Render  *web.Renderer
 	Keyring *crypto.Keyring
+	// Access decides who may use the panel; nil-free, built by New.
+	Access *access.Resolver
 	// Public limits anonymous callers of the subscription routes by address.
 	Public *ratelimit.Limiter
 }
 
-// New builds the handler set.
+// New builds the handler set. The Forgejo directory comes from the
+// environment; tests replace Access with their own resolver.
 func New(a *auth.Manager, subs *subscription.Service, renderer *web.Renderer, keyring *crypto.Keyring) *Handlers {
+	resolver := access.NewResolver(access.NewClientFromEnv())
+	if a != nil {
+		// A live invitation is the way to call in somebody outside a team. The
+		// cookie is verified by the session signer, so the check cannot be
+		// forged from the outside.
+		resolver.Invite = func(ctx context.Context, r *http.Request, _, email string) bool {
+			inv := a.PendingInvite(ctx, r)
+			if inv == nil {
+				return false
+			}
+			return inv.Email == "" || strings.EqualFold(inv.Email, email)
+		}
+	}
 	return &Handlers{
-		Auth: a, Subs: subs, Render: renderer, Keyring: keyring,
+		Auth: a, Subs: subs, Render: renderer, Keyring: keyring, Access: resolver,
 		Public: ratelimit.New(PublicRequestLimit, PublicRequestWindow),
 	}
 }
@@ -68,6 +85,8 @@ func (h *Handlers) Router() http.Handler {
 	r.Use(middleware.RealIP)
 	r.Use(securityHeaders)
 	r.Use(h.Auth.Middleware)
+	// Политика доступа — после сессии: она судит уже известный аккаунт.
+	r.Use(h.accessGate)
 
 	r.Handle("/static/*", staticHandler())
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {

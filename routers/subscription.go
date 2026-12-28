@@ -8,7 +8,11 @@ import (
 	"strconv"
 	"strings"
 
+	"git.cu3rd.ru/cu3rd/vpn/models/db"
+	submodel "git.cu3rd.ru/cu3rd/vpn/models/subscription"
+	"git.cu3rd.ru/cu3rd/vpn/models/user"
 	"git.cu3rd.ru/cu3rd/vpn/modules/setting"
+	"git.cu3rd.ru/cu3rd/vpn/services/auth/access"
 	subservice "git.cu3rd.ru/cu3rd/vpn/services/subscription"
 
 	"github.com/go-chi/chi/v5"
@@ -52,6 +56,12 @@ func (h *Handlers) limitPublic(next http.Handler) http.Handler {
 
 // subscriptionFeed answers both public routes with the mixed server list.
 func (h *Handlers) subscriptionFeed(w http.ResponseWriter, r *http.Request) {
+	// Токен — это владелец подписки, а не сам вызывающий: политика доступа
+	// судит аккаунт-владельца. Отказ не должен записывать устройство, поэтому
+	// проверка идёт до PublicFeed.
+	if !h.feedAllowed(w, r) {
+		return
+	}
 	userAgent := r.UserAgent()
 	feed, _, err := h.Subs.PublicFeed(r.Context(), chi.URLParam(r, "token"), userAgent, clientIP(r))
 	if err != nil {
@@ -67,6 +77,36 @@ func (h *Handlers) subscriptionFeed(w http.ResponseWriter, r *http.Request) {
 	head.Set("Profile-Title", feed.Name)
 	head.Set("Profile-Update-Interval", "10")
 	writePlain(w, http.StatusOK, body)
+}
+
+// feedAllowed applies the panel policy to the account that owns the token. A
+// token that does not resolve is left to the feed handler: it answers 404 and
+// must not turn into an access error. The token itself never reaches a log.
+func (h *Handlers) feedAllowed(w http.ResponseWriter, r *http.Request) bool {
+	ctx := r.Context()
+	sub, err := submodel.GetByToken(ctx, chi.URLParam(r, "token"))
+	if err != nil {
+		return true
+	}
+	owner, err := user.GetByID(ctx, sub.UserID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotExist) {
+			// Осиротевшая подписка: владельца нет, судить некого. Ответ даёт
+			// сам фид — для него это неизвестный токен.
+			return true
+		}
+		slog.ErrorContext(ctx, "load subscription owner", "subscription", sub.ID, "error", err)
+		writePlain(w, http.StatusInternalServerError, "internal error\n")
+		return false
+	}
+	decision := h.Access.Allow(ctx, r, access.Subject{Login: owner.Login, Email: owner.Email, Role: user.Role(owner.Role)})
+	if decision.Allowed {
+		return true
+	}
+	slog.WarnContext(ctx, "subscription feed denied", "subscription", sub.ID, "login", owner.Login,
+		"mode", string(decision.Mode), "reason", decision.Reason, "request_id", requestID(r))
+	writePlain(w, http.StatusForbidden, access.DeniedText+"\n")
+	return false
 }
 
 // writePlain writes a text response with the headers a bearer-URL resource

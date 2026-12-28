@@ -32,12 +32,14 @@ import (
 
 // authFixture — изолированная панель на sqlite с одним владельцем.
 type authFixture struct {
-	t      *testing.T
-	ctx    context.Context
-	auth   *auth.Manager
-	subs   *subscription.Service
-	router http.Handler
-	user   *user.User
+	t        *testing.T
+	ctx      context.Context
+	auth     *auth.Manager
+	subs     *subscription.Service
+	router   http.Handler
+	handlers *Handlers
+	dir      *testDirectory
+	user     *user.User
 }
 
 func newAuthFixture(t *testing.T) *authFixture {
@@ -77,13 +79,17 @@ func newAuthFixture(t *testing.T) *authFixture {
 	require.NoError(t, err, "не удалось собрать keyring")
 	manager := auth.NewManager(keyring, crypto.NewSigner(setting.SecretKey))
 	subs := subscription.New(keyring)
+	dir := newTestDirectory()
 	handlers := New(manager, subs, web.NewRenderer(), keyring)
+	// Правило читает Forgejo через подменённый каталог: тесты не ходят в сеть.
+	handlers.Access.Directory = dir
 
 	owner, err := user.EnsureSuperadmin(ctx, setting.SuperAdminLogin)
 	require.NoError(t, err, "не удалось создать владельца")
 
 	return &authFixture{
-		t: t, ctx: ctx, auth: manager, subs: subs, router: handlers.Router(), user: owner,
+		t: t, ctx: ctx, auth: manager, subs: subs, router: handlers.Router(),
+		handlers: handlers, dir: dir, user: owner,
 	}
 }
 
