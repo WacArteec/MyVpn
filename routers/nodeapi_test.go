@@ -67,6 +67,12 @@ func newNodeFixture(t *testing.T) *nodeFixture {
 	require.NoError(t, migrations.Migrate(ctx, engine), "миграции не применились")
 	db.SetEngine(engine)
 
+	return buildNodeFixture(t, ctx)
+}
+
+// buildNodeFixture наполняет открытую базу узлом, точкой доступа и подпиской.
+func buildNodeFixture(t *testing.T, ctx context.Context) *nodeFixture {
+	t.Helper()
 	keyring, err := crypto.NewKeyring("test:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)))
 	require.NoError(t, err, "не удалось собрать keyring")
 	owner, token := newNode(t, ctx, "test-node")

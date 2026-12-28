@@ -3,7 +3,6 @@ package usage
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"git.cu3rd.ru/cu3rd/vpn/models/db"
@@ -35,19 +34,30 @@ var ErrSampleSeen = errors.New("usage sample already booked")
 
 // RecordSample remembers a sample and reports ErrSampleSeen when it was here
 // before. Callers book the traffic only when this returns nil.
+//
+// Дубликат гасится самим SQL (ON CONFLICT DO NOTHING), а не разбором текста
+// ошибки: в Postgres любой сбой запроса внутри транзакции переводит её в
+// aborted, и последующий COMMIT возвращает ErrTxCommitRollback. ON CONFLICT
+// не ошибка, поэтому транзакция остаётся валидной и батч можно ретраить.
 func RecordSample(ctx context.Context, subscriptionID, at, now int64) error {
 	if subscriptionID <= 0 || at <= 0 {
 		return errors.New("usage sample needs a subscription and a timestamp")
 	}
-	_, err := db.GetEngine(ctx).Insert(&Sample{
-		SubscriptionID: subscriptionID,
-		AtUnix:         at,
-		CreatedUnix:    now,
-	})
-	if err != nil && isDuplicate(err) {
+	result, err := db.GetEngine(ctx).Exec(
+		"INSERT INTO usage_samples (subscription_id, at_unix, created_unix) VALUES (?, ?, ?) "+
+			"ON CONFLICT (subscription_id, at_unix) DO NOTHING",
+		subscriptionID, at, now)
+	if err != nil {
+		return err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if inserted == 0 {
 		return ErrSampleSeen
 	}
-	return err
+	return nil
 }
 
 // PruneSamples drops the part of the ledger that can no longer match a retry.
@@ -55,20 +65,4 @@ func PruneSamples(ctx context.Context, now int64) error {
 	cutoff := now - int64(SampleRetention.Seconds())
 	_, err := db.GetEngine(ctx).Where("created_unix < ?", cutoff).Delete(new(Sample))
 	return err
-}
-
-// isDuplicate recognises the unique-constraint violation of both engines: the
-// SQLite build reports a constraint failure, Postgres a unique violation.
-func isDuplicate(err error) bool {
-	text := err.Error()
-	for _, marker := range []string{
-		"UNIQUE constraint failed",
-		"duplicate key value violates unique constraint",
-		"Duplicate entry",
-	} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	return false
 }
